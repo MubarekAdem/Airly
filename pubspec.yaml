@@ -1,0 +1,22 @@
+name: airly
+description: Share files over Wi-Fi or a hotspot with native apps and browsers.
+version: 1.0.0+1
+publish_to: none
+environment:
+  sdk: ^3.8.0
+dependencies:
+  flutter:
+    sdk: flutter
+  file_selector: ^1.0.3
+  qr_flutter: ^4.1.0
+  path_provider: ^2.1.5
+  desktop_drop: ^0.8.4
+  nsd: ^5.0.1
+  basic_utils: ^5.8.2
+  archive: ^4.7.1
+  crypto: ^3.0.8
+  file_picker: ^13.6.3
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/branding/airly.png

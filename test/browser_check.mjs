@@ -1,0 +1,22 @@
+import {readFileSync} from 'node:fs';
+import {runInNewContext} from 'node:vm';
+import assert from 'node:assert/strict';
+const js=readFileSync(new URL('../lib/transfer.dart',import.meta.url),'utf8').split('<script>')[1].split('</script>')[0];
+const elements={},saved=[];
+function el(){return {value:'',replaceChildren(){},append(){},setAttribute(){},remove(){},click(){saved.push(this.href)}}}
+const data={files:[{name:'first',id:'a',size:4}],uploads:false};
+const env={document:{body:el(),getElementById:id=>elements[id]??=el(),querySelector:el,createElement:el},fetch:async()=>({ok:true,json:async()=>data}),AbortController,setTimeout(){},clearTimeout(){}};
+await runInNewContext(js,env);
+assert.deepEqual(saved,[]);
+elements.auto.onclick();
+assert.deepEqual(saved,['a']);
+data.files.push({name:'second',id:'b',size:10});
+data.uploads=true;
+await env.sync();await env.sync();
+assert.deepEqual(saved,['a','b']);
+assert.equal(elements.send.hidden,false);
+elements.auto.onclick();
+data.files.push({name:'third',id:'c',size:2});
+await env.sync();
+assert.deepEqual(saved,['a','b']);
+console.log('Auto-receive, deduplication, upload toggle and stop passed');

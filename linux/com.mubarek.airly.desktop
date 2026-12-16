@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Airly
+Comment=Share files with nearby devices
+Exec=airly
+Icon=com.mubarek.airly
+StartupWMClass=com.mubarek.airly
+Categories=Network;FileTransfer;
+Terminal=false
