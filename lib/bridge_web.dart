@@ -28,6 +28,9 @@ class LocalItem {
   const LocalItem({required this.name, required this.size});
 }
 
+LocalItem webLocalItem(String name, int size) =>
+    LocalItem(name: name, size: size);
+
 Widget? buildLocalImage(
   LocalItem item, {
   int? cacheWidth,

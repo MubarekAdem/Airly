@@ -25,6 +25,9 @@ class LocalItem {
   LocalItem(this.file) : name = nameOf(file), size = file.statSync().size;
 }
 
+LocalItem webLocalItem(String name, int size) =>
+    throw UnsupportedError('webLocalItem is only used on web');
+
 Widget? buildLocalImage(
   LocalItem item, {
   int? cacheWidth,

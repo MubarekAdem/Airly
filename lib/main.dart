@@ -10,6 +10,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'bridge.dart';
 import 'nearby.dart';
 import 'security.dart';
+import 'webrtc.dart';
 
 const ink = Color(0xff24232c),
     accent = Color(0xff5943bb),
@@ -64,9 +65,13 @@ class _Home extends State<Home> {
   final service = HostSession();
   final peerClient = PeerSession();
   final address = TextEditingController();
+  final rtcAnswer = TextEditingController();
   late final nearby = Nearby(update);
+  late final rtcHost = WebRtcHost(update);
+  late final rtcGuest = WebRtcGuest(_onRtcGuestChanged);
   FlowControl? flow;
   bool dragging = false;
+  final Map<XFile, int> _webSizes = {};
   List<String> ips = [];
   String? ip;
   bool host = !isWeb, busy = false, allowed = false;
@@ -95,7 +100,31 @@ class _Home extends State<Home> {
   }
 
   Future<void> init() async {
-    if (isWeb) return;
+    if (isWeb) {
+      final frag = Uri.base.fragment;
+      final qOffer = Uri.base.queryParameters['offer'];
+      if (frag.startsWith('join=')) {
+        host = false;
+        address.text = '${Uri.base.origin}${Uri.base.path}#$frag';
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) run('Connecting…', join);
+        });
+        return;
+      }
+      final rawOffer = frag.startsWith('offer=')
+          ? Uri.decodeComponent(frag.substring(6))
+          : qOffer;
+      if (rawOffer != null && rawOffer.isNotEmpty) {
+        host = false;
+        address.text = rawOffer.startsWith('airly-offer:')
+            ? rawOffer
+            : 'airly-offer:$rawOffer';
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) run('Connecting', join);
+        });
+      }
+      return;
+    }
     try {
       await service.init(update);
       await networks();
@@ -112,14 +141,34 @@ class _Home extends State<Home> {
     update();
   }
 
+  void _onRtcGuestChanged() {
+    if (rtcGuest.connected) {
+      remote = rtcGuest.files;
+      allowed = rtcGuest.uploads;
+      if (autoReceive) {
+        for (final f in remote) {
+          final id = f['id'] as String;
+          if (!handled.contains(id)) {
+            handled.add(id);
+            rtcGuest.requestFile(id);
+          }
+        }
+      }
+    }
+    update();
+  }
+
   @override
   void dispose() {
     watcher?.cancel();
     nearby.close();
     flow?.cancel();
     service.stop();
+    rtcHost.stop();
+    rtcGuest.close();
     peerClient.close();
     address.dispose();
+    rtcAnswer.dispose();
     super.dispose();
   }
 
@@ -189,6 +238,33 @@ class _Home extends State<Home> {
 
   Future<void> join() async {
     final raw = address.text.trim();
+    if (isWeb && raw.contains('#join=')) {
+      final idx = raw.indexOf('#join=');
+      final roomId = raw.substring(idx + 6).trim();
+      task = 'Connecting to host…';
+      update();
+      handled.clear();
+      autoReceive = false;
+      filter = '';
+      remote = [];
+      allowed = false;
+      await rtcGuest.joinRoom(roomId);
+      return;
+    }
+    if (isWeb &&
+        (raw.startsWith('airly-offer:') ||
+            raw.contains('#offer=') ||
+            raw.contains('?offer='))) {
+      task = 'Creating WebRTC answer…';
+      update();
+      handled.clear();
+      autoReceive = false;
+      filter = '';
+      remote = [];
+      allowed = false;
+      await rtcGuest.joinOffer(raw);
+      return;
+    }
     final uri = Uri.parse(raw.endsWith('/') ? raw : '$raw/');
     if (uri.scheme != 'https' ||
         uri.host.isEmpty ||
@@ -300,9 +376,20 @@ class _Home extends State<Home> {
       task = s;
       update();
     });
+    if (isWeb && host) {
+      for (final xfile in prepared) {
+        _webSizes[xfile] = await xfile.length();
+      }
+      rtcHost.addFiles(prepared);
+      return;
+    }
     for (final xfile in prepared) {
       if (host) {
         service.addXFile(xfile);
+      } else if (rtcGuest.connected) {
+        task = 'Sending ${xfile.name}';
+        update();
+        await rtcGuest.sendFile(xfile);
       } else {
         task = 'Sending ${xfile.name}';
         progress = 0;
@@ -324,6 +411,11 @@ class _Home extends State<Home> {
   }
 
   Future<void> save(Map f) async {
+    if (rtcGuest.connected) {
+      handled.add(f['id'] as String);
+      rtcGuest.requestFile(f['id'] as String);
+      return;
+    }
     final control = flow = FlowControl();
     await peerClient.saveFile(
       peer!,
@@ -552,18 +644,161 @@ class _Home extends State<Home> {
           children: [
             if (host) ...[
               if (!service.supported) ...[
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Icon(
-                    Icons.wifi_tethering_off_rounded,
-                    size: 60,
-                    color: violet,
+                if (!rtcHost.active) ...[
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Icon(
+                      Icons.wifi_tethering_rounded,
+                      size: 60,
+                      color: violet,
+                    ),
                   ),
-                ),
-                heading('Hosting requires the native app'),
-                const Text(
-                  'Browsers cannot open a local HTTPS server. Use the desktop or mobile Airly app to host, and use Join here to receive or upload files.',
-                ),
+                  heading('Host in browser (WebRTC)'),
+                  const Text(
+                    'Share files directly browser-to-browser on the same Wi-Fi or hotspot without a native app.',
+                  ),
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    onPressed: busy
+                        ? null
+                        : () => run('Creating WebRTC offer…', rtcHost.start),
+                    icon: const Icon(Icons.link),
+                    label: const Text('Start WebRTC session'),
+                  ),
+                ] else ...[
+                  Text(
+                    rtcHost.connected
+                        ? '●   WebRTC connected'
+                        : '●   Waiting for guest answer',
+                    style: TextStyle(color: violet, fontWeight: FontWeight.bold),
+                  ),
+                  if (!rtcHost.connected && rtcHost.offerCode != null) ...[
+                    Builder(
+                      builder: (context) {
+                        final base = Uri.base;
+                        final qrUrl = rtcHost.roomId != null
+                            ? '${base.origin}${base.path}#join=${rtcHost.roomId}'
+                            : '${base.origin}${base.path}#offer=${rtcHost.offerCode!.substring('airly-offer:'.length)}';
+                        final isLocalhost =
+                            base.host == 'localhost' ||
+                            base.host == '127.0.0.1';
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Center(
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 16,
+                                ),
+                                child: QrImageView(
+                                  data: qrUrl,
+                                  size: 196,
+                                  backgroundColor: Colors.white,
+                                ),
+                              ),
+                            ),
+                            const Text('Scan with your phone camera to join.'),
+                            SelectableText(
+                              qrUrl,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            TextButton.icon(
+                              onPressed: () async {
+                                await Clipboard.setData(
+                                  ClipboardData(text: qrUrl),
+                                );
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text('Link copied'),
+                                    ),
+                                  );
+                                }
+                              },
+                              icon: const Icon(Icons.copy),
+                              label: const Text('Copy link'),
+                            ),
+                            if (isLocalhost)
+                              const Padding(
+                                padding: EdgeInsets.only(top: 4),
+                                child: Text(
+                                  'Open Airly via your LAN IP instead of localhost so another device can scan this link.',
+                                  style: TextStyle(fontSize: 12),
+                                ),
+                              ),
+                          ],
+                        );
+                      },
+                    ),
+                    if (rtcHost.roomId == null) ...[
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: rtcAnswer,
+                        enabled: !busy,
+                        onChanged: (_) => setState(() {}),
+                        decoration: InputDecoration(
+                          labelText: 'Paste guest answer code',
+                          suffixIcon: IconButton(
+                            tooltip: 'Paste answer',
+                            icon: const Icon(Icons.content_paste_rounded),
+                            onPressed: () async {
+                              final value = await Clipboard.getData(
+                                'text/plain',
+                              );
+                              if (mounted && value?.text != null) {
+                                setState(() => rtcAnswer.text = value!.text!);
+                              }
+                            },
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      FilledButton(
+                        onPressed: busy || rtcAnswer.text.trim().isEmpty
+                            ? null
+                            : () => run(
+                                'Connecting guest…',
+                                () => rtcHost.acceptAnswer(rtcAnswer.text),
+                              ),
+                        child: const Text('Connect guest'),
+                      ),
+                    ],
+                  ],
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Allow uploads'),
+                    value: rtcHost.uploads,
+                    onChanged: (v) => setState(() => rtcHost.uploads = v),
+                  ),
+                  if (rtcHost.received.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Received from guest',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    for (final item in rtcHost.received)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(item.name, overflow: TextOverflow.ellipsis),
+                        subtitle: Text(size(item.size)),
+                        trailing: IconButton(
+                          tooltip: 'Save',
+                          icon: const Icon(Icons.download_outlined),
+                          onPressed: () => rtcHost.downloadReceived(item),
+                        ),
+                      ),
+                  ],
+                  const SizedBox(height: 8),
+                  FilledButton(
+                    onPressed: () async {
+                      rtcAnswer.clear();
+                      await rtcHost.stop();
+                    },
+                    child: const Text('End session'),
+                  ),
+                ],
               ] else if (link == null) ...[
                 Align(
                   alignment: Alignment.centerLeft,
@@ -703,13 +938,48 @@ class _Home extends State<Home> {
               ],
             ] else ...[
               heading(
-                peer == null
-                    ? 'Join a session'
+                peer == null && !rtcGuest.connected
+                    ? (rtcGuest.answerCode != null
+                          ? 'Send answer to host'
+                          : 'Join a session')
                     : reconnecting
                     ? 'Reconnecting…'
                     : 'Connected',
               ),
-              if (peer == null) ...[
+              if (peer == null && !rtcGuest.connected) ...[
+                if (rtcGuest.answerCode != null) ...[
+                  Center(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 16),
+                      child: QrImageView(
+                        data: rtcGuest.answerCode!,
+                        size: 196,
+                        backgroundColor: Colors.white,
+                      ),
+                    ),
+                  ),
+                  const Text(
+                    'Copy this answer code and paste it on the host to finish connecting.',
+                  ),
+                  TextButton.icon(
+                    onPressed: () async {
+                      await Clipboard.setData(
+                        ClipboardData(text: rtcGuest.answerCode!),
+                      );
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('Answer code copied')),
+                        );
+                      }
+                    },
+                    icon: const Icon(Icons.copy),
+                    label: const Text('Copy answer code'),
+                  ),
+                  TextButton(
+                    onPressed: () => rtcGuest.close(),
+                    child: const Text('Cancel'),
+                  ),
+                ] else ...[
                 if (!isWeb) ...[
                   Row(
                     children: [
@@ -747,7 +1017,9 @@ class _Home extends State<Home> {
                   onChanged: isWeb ? (_) => setState(() {}) : null,
                   onSubmitted: (_) => run('Connecting', join),
                   decoration: InputDecoration(
-                    labelText: 'Full Airly link',
+                    labelText: isWeb
+                        ? 'Full Airly link or WebRTC offer'
+                        : 'Full Airly link',
                     suffixIcon: IconButton(
                       tooltip: 'Paste link',
                       icon: const Icon(Icons.content_paste_rounded),
@@ -775,8 +1047,13 @@ class _Home extends State<Home> {
                   onPressed: busy ? null : () => run('Connecting', join),
                   child: const Text('Connect'),
                 ),
+                ],
               ] else ...[
-                Text(peer!.authority),
+                Text(
+                  rtcGuest.connected
+                      ? 'Connected via WebRTC'
+                      : peer!.authority,
+                ),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Auto-receive'),
@@ -794,19 +1071,22 @@ class _Home extends State<Home> {
                 if (autoReceive)
                   const Text('Turn off to stop after the current file.'),
               ],
-              if (peer != null)
+              if (peer != null || rtcGuest.connected)
                 TextButton(
                   onPressed: busy
                       ? null
-                      : () => setState(() {
-                          watcher?.cancel();
-                          autoReceive = false;
-                          peer = null;
-                          remote = [];
-                          filter = '';
-                          allowed = false;
-                          address.clear();
-                        }),
+                      : () async {
+                          await rtcGuest.close();
+                          setState(() {
+                            watcher?.cancel();
+                            autoReceive = false;
+                            peer = null;
+                            remote = [];
+                            filter = '';
+                            allowed = false;
+                            address.clear();
+                          });
+                        },
                   child: const Text('Disconnect'),
                 ),
             ],
@@ -820,7 +1100,14 @@ class _Home extends State<Home> {
         ),
       ),
     );
-    final local = inbox ? service.receivedFiles : service.sharedFiles;
+    final local = inbox
+        ? service.receivedFiles
+        : isWeb
+        ? [
+            for (final f in rtcHost.files)
+              webLocalItem(f.name, _webSizes[f] ?? 0),
+          ]
+        : service.sharedFiles;
     final count = inbox || host ? local.length : remote.length;
     final total = inbox || host
         ? local.fold<int>(0, (sum, f) => sum + (f.size < 0 ? 0 : f.size))
@@ -872,7 +1159,11 @@ class _Home extends State<Home> {
                 onPressed: busy
                     ? null
                     : () => setState(() {
-                        service.clearSharedFiles();
+                        if (isWeb) {
+                          rtcHost.clearFiles();
+                        } else {
+                          service.clearSharedFiles();
+                        }
                         filter = '';
                       }),
                 child: const Text('Unshare all'),
@@ -909,10 +1200,8 @@ class _Home extends State<Home> {
                   inbox
                       ? 'Received files will appear here.'
                       : host
-                      ? (service.supported
-                            ? 'Choose what to share'
-                            : 'Switch to Join to connect')
-                      : peer == null
+                      ? 'Choose what to share'
+                      : peer == null && !rtcGuest.connected
                       ? 'Connect to see shared files.'
                       : 'Waiting for files',
                   style: const TextStyle(
@@ -921,15 +1210,17 @@ class _Home extends State<Home> {
                   ),
                   textAlign: TextAlign.center,
                 ),
-                if (host && !inbox && service.supported) ...[
+                if (host && !inbox) ...[
                   const SizedBox(height: 6),
-                  const Text(
-                    'Drop files and folders here, or choose below',
+                  Text(
+                    isWeb
+                        ? 'Drop files here, or choose below'
+                        : 'Drop files and folders here, or choose below',
                     textAlign: TextAlign.center,
                   ),
                 ],
                 const SizedBox(height: 18),
-                if (!inbox && ((host && service.supported) || (!host && allowed)))
+                if (!inbox && (host || (!host && allowed)))
                   addButton(),
               ],
             ),
@@ -940,7 +1231,7 @@ class _Home extends State<Home> {
               spacing: 10,
               runSpacing: 8,
               children: [
-                if ((host && service.supported) || (!host && allowed))
+                if (host || (!host && allowed))
                   addButton(),
                 if (!host)
                   OutlinedButton.icon(
@@ -986,8 +1277,15 @@ class _Home extends State<Home> {
                   });
                 } else {
                   setState(() {
-                    service.removeSharedItem(f);
-                    if (service.sharedFiles.isEmpty) filter = '';
+                    if (isWeb) {
+                      rtcHost.removeFile(
+                        rtcHost.files.firstWhere((x) => x.name == f.name),
+                      );
+                      if (rtcHost.files.isEmpty) filter = '';
+                    } else {
+                      service.removeSharedItem(f);
+                      if (service.sharedFiles.isEmpty) filter = '';
+                    }
                   });
                 }
               }, item: f),
@@ -1008,17 +1306,19 @@ class _Home extends State<Home> {
         ],
         const SizedBox(height: 20),
         if (inbox && !isWeb) SelectableText('Saved to ${service.folderPath}'),
-        if (service.events.isNotEmpty)
+        if ((isWeb && host ? rtcHost.events : service.events).isNotEmpty)
           Row(
             children: [
               Expanded(child: heading('Activity')),
               TextButton(
-                onPressed: () => setState(service.clearEvents),
+                onPressed: () => setState(
+                  isWeb && host ? rtcHost.clearEvents : service.clearEvents,
+                ),
                 child: const Text('Clear history'),
               ),
             ],
           ),
-        for (final event in service.events)
+        for (final event in (isWeb && host ? rtcHost.events : service.events))
           ListTile(contentPadding: EdgeInsets.zero, title: Text(event)),
       ],
     );
@@ -1027,7 +1327,7 @@ class _Home extends State<Home> {
           !isIOS &&
           !busy &&
           !inbox &&
-          ((host && service.supported) || (!host && allowed)),
+          (host || (!host && allowed)),
       onDragEntered: (_) => setState(() => dragging = true),
       onDragExited: (_) => setState(() => dragging = false),
       onDragDone: (d) {
@@ -1117,7 +1417,7 @@ class _Home extends State<Home> {
                         ButtonSegment(value: false, label: Text('Join')),
                       ],
                       selected: {host},
-                      onSelectionChanged: busy || link != null
+                      onSelectionChanged: busy || link != null || rtcHost.active
                           ? null
                           : (v) => setState(() {
                               host = v.first;
