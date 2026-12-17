@@ -1156,6 +1156,14 @@ class _Home extends State<Home> {
           Text(t.speed),
           controls(t.control),
         ],
+        if (isWeb && (host ? rtcHost.transfer : rtcGuest.transfer) != null) ...[
+          Text((host ? rtcHost.transfer! : rtcGuest.transfer!).title),
+          LinearProgressIndicator(
+            value: (host ? rtcHost.transfer! : rtcGuest.transfer!).ratio,
+          ),
+          Text((host ? rtcHost.transfer! : rtcGuest.transfer!).speed),
+          const SizedBox(height: 12),
+        ],
         if (error != null)
           SelectableText(error!, style: const TextStyle(color: Colors.red)),
         Row(

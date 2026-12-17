@@ -6,6 +6,7 @@ class WebRtcHost {
   bool get connected => false;
   bool get uploads => false;
   set uploads(bool v) {}
+  ({String title, double? ratio, String speed})? get transfer => null;
   String? get offerCode => null;
   String? get roomId => null;
   List<XFile> get files => const [];
@@ -25,6 +26,7 @@ class WebRtcGuest {
   WebRtcGuest(void Function() onChanged);
   bool get connected => false;
   bool get uploads => false;
+  ({String title, double? ratio, String speed})? get transfer => null;
   String? get answerCode => null;
   List<Map<String, dynamic>> get files => const [];
   Future<void> joinOffer(String code) async {}

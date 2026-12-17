@@ -210,8 +210,25 @@ void _triggerBlobDownload(String name, List<int> bytes) {
   web.URL.revokeObjectURL(url);
 }
 
-Future<void> _sendBytes(web.RTCDataChannel ch, Uint8List bytes) async {
+String _fmtSize(int n) {
+  var i = 0;
+  var v = n.toDouble();
+  while (v >= 1024 && i < 4) {
+    v /= 1024;
+    i++;
+  }
+  return '${v.toStringAsFixed(i == 0 ? 0 : 1)} ${['B', 'KB', 'MB', 'GB', 'TB'][i]}';
+}
+
+Future<void> _sendBytes(
+  web.RTCDataChannel ch,
+  Uint8List bytes,
+  void Function(int sent, int total, int ms)? onProgress,
+) async {
   var offset = 0;
+  var chunks = 0;
+  var lastUi = -200;
+  final watch = Stopwatch()..start();
   while (offset < bytes.length) {
     if (ch.readyState != 'open') {
       throw Exception('Connection closed.');
@@ -227,6 +244,15 @@ Future<void> _sendBytes(web.RTCDataChannel ch, Uint8List bytes) async {
         : bytes.length;
     ch.send(bytes.sublist(offset, end).toJS);
     offset = end;
+    chunks++;
+    final ms = watch.elapsedMilliseconds;
+    if (ms - lastUi >= 120 || offset == bytes.length) {
+      lastUi = ms;
+      onProgress?.call(offset, bytes.length, ms);
+      await Future<void>.delayed(Duration.zero);
+    } else if (chunks % 16 == 0) {
+      await Future<void>.delayed(Duration.zero);
+    }
   }
 }
 
@@ -250,7 +276,12 @@ class WebRtcHost {
   int _nextId = 1;
 
   String? _incomingName;
+  int _incomingTotal = 0;
+  int _incomingGot = 0;
+  int _incomingLastUi = -200;
+  final Stopwatch _incomingWatch = Stopwatch();
   final BytesBuilder _incomingBuf = BytesBuilder(copy: false);
+  ({String title, double? ratio, String speed})? _transfer;
 
   bool get active => _pc != null;
   bool get connected => _connected;
@@ -263,6 +294,7 @@ class WebRtcHost {
 
   String? get offerCode => _offerCode;
   String? get roomId => _roomId;
+  ({String title, double? ratio, String speed})? get transfer => _transfer;
   List<XFile> get files => List.unmodifiable(_files);
   List<({String name, int size, List<int> bytes})> get received =>
       List.unmodifiable(_received);
@@ -385,7 +417,23 @@ class WebRtcHost {
           _onControl(msg);
         } else if (data.isA<JSArrayBuffer>()) {
           if (_incomingName != null) {
-            _incomingBuf.add((data as JSArrayBuffer).toDart.asUint8List());
+            final chunk = (data as JSArrayBuffer).toDart.asUint8List();
+            _incomingBuf.add(chunk);
+            _incomingGot += chunk.length;
+            final ms = _incomingWatch.elapsedMilliseconds;
+            if (ms - _incomingLastUi >= 120 ||
+                (_incomingTotal > 0 && _incomingGot >= _incomingTotal)) {
+              _incomingLastUi = ms;
+              _transfer = (
+                title: 'Receiving $_incomingName',
+                ratio: _incomingTotal > 0
+                    ? (_incomingGot / _incomingTotal).clamp(0.0, 1.0)
+                    : null,
+                speed:
+                    '${_fmtSize(_incomingGot)} of ${_fmtSize(_incomingTotal)} · ${_fmtSize(_incomingGot * 1000 ~/ (ms + 1))}/s',
+              );
+              _onChanged();
+            }
           }
         }
       }).toJS,
@@ -408,18 +456,45 @@ class WebRtcHost {
           'size': bytes.length,
         }).toJS,
       );
-      await _sendBytes(ch, bytes);
+      try {
+        await _sendBytes(ch, bytes, (sent, total, ms) {
+          _transfer = (
+            title: 'Sending ${file.name}',
+            ratio: total > 0 ? sent / total : null,
+            speed:
+                '${_fmtSize(sent)} of ${_fmtSize(total)} · ${_fmtSize(sent * 1000 ~/ (ms + 1))}/s',
+          );
+          _onChanged();
+        });
+      } finally {
+        _transfer = null;
+        _onChanged();
+      }
       if (ch.readyState == 'open') {
         ch.send(jsonEncode({'type': 'file-end', 'id': id}).toJS);
         _log('Sent · ${file.name}');
       }
     } else if (type == 'put-start' && _uploads) {
       _incomingName = (msg['name'] as String?) ?? 'upload';
+      _incomingTotal = (msg['size'] as num?)?.toInt() ?? 0;
+      _incomingGot = 0;
+      _incomingLastUi = -200;
+      _incomingWatch
+        ..reset()
+        ..start();
       _incomingBuf.clear();
+      _transfer = (
+        title: 'Receiving $_incomingName',
+        ratio: _incomingTotal > 0 ? 0.0 : null,
+        speed: '0 B of ${_fmtSize(_incomingTotal)}',
+      );
+      _onChanged();
     } else if (type == 'put-end' && _uploads && _incomingName != null) {
       final name = _incomingName!;
       final bytes = _incomingBuf.takeBytes();
       _incomingName = null;
+      _incomingWatch.stop();
+      _transfer = null;
       _received.insert(0, (name: name, size: bytes.length, bytes: bytes));
       _log('Received · $name');
     }
@@ -497,6 +572,10 @@ class WebRtcHost {
     _connected = false;
     _uploads = false;
     _incomingName = null;
+    _incomingTotal = 0;
+    _incomingGot = 0;
+    _transfer = null;
+    _incomingWatch.stop();
     _incomingBuf.clear();
     _onChanged();
   }
@@ -514,10 +593,16 @@ class WebRtcGuest {
   List<Map<String, dynamic>> _files = const [];
 
   String? _dlName;
+  int _dlTotal = 0;
+  int _dlGot = 0;
+  int _dlLastUi = -200;
+  final Stopwatch _dlWatch = Stopwatch();
   final BytesBuilder _dlBuf = BytesBuilder(copy: false);
+  ({String title, double? ratio, String speed})? _transfer;
 
   bool get connected => _connected;
   bool get uploads => _uploads;
+  ({String title, double? ratio, String speed})? get transfer => _transfer;
   String? get answerCode => _answerCode;
   List<Map<String, dynamic>> get files => _files;
 
@@ -555,7 +640,23 @@ class WebRtcGuest {
               _onControl(msg);
             } else if (data.isA<JSArrayBuffer>()) {
               if (_dlName != null) {
-                _dlBuf.add((data as JSArrayBuffer).toDart.asUint8List());
+                final chunk = (data as JSArrayBuffer).toDart.asUint8List();
+                _dlBuf.add(chunk);
+                _dlGot += chunk.length;
+                final ms = _dlWatch.elapsedMilliseconds;
+                if (ms - _dlLastUi >= 120 ||
+                    (_dlTotal > 0 && _dlGot >= _dlTotal)) {
+                  _dlLastUi = ms;
+                  _transfer = (
+                    title: 'Saving $_dlName',
+                    ratio: _dlTotal > 0
+                        ? (_dlGot / _dlTotal).clamp(0.0, 1.0)
+                        : null,
+                    speed:
+                        '${_fmtSize(_dlGot)} of ${_fmtSize(_dlTotal)} · ${_fmtSize(_dlGot * 1000 ~/ (ms + 1))}/s',
+                  );
+                  _onChanged();
+                }
               }
             }
           }).toJS,
@@ -628,12 +729,27 @@ class WebRtcGuest {
       _onChanged();
     } else if (type == 'file-start') {
       _dlName = msg['name'] as String?;
+      _dlTotal = (msg['size'] as num?)?.toInt() ?? 0;
+      _dlGot = 0;
+      _dlLastUi = -200;
+      _dlWatch
+        ..reset()
+        ..start();
       _dlBuf.clear();
+      _transfer = (
+        title: 'Saving $_dlName',
+        ratio: _dlTotal > 0 ? 0.0 : null,
+        speed: '0 B of ${_fmtSize(_dlTotal)}',
+      );
+      _onChanged();
     } else if (type == 'file-end' && _dlName != null) {
       final name = _dlName!;
       final bytes = _dlBuf.takeBytes();
       _dlName = null;
+      _dlWatch.stop();
+      _transfer = null;
       _triggerBlobDownload(name, bytes);
+      _onChanged();
     }
   }
 
@@ -656,7 +772,20 @@ class WebRtcGuest {
         'size': bytes.length,
       }).toJS,
     );
-    await _sendBytes(ch, bytes);
+    try {
+      await _sendBytes(ch, bytes, (sent, total, ms) {
+        _transfer = (
+          title: 'Sending ${file.name}',
+          ratio: total > 0 ? sent / total : null,
+          speed:
+              '${_fmtSize(sent)} of ${_fmtSize(total)} · ${_fmtSize(sent * 1000 ~/ (ms + 1))}/s',
+        );
+        _onChanged();
+      });
+    } finally {
+      _transfer = null;
+      _onChanged();
+    }
     if (ch.readyState == 'open') {
       ch.send(jsonEncode({'type': 'put-end'}).toJS);
     }
@@ -672,6 +801,10 @@ class WebRtcGuest {
     _uploads = false;
     _files = const [];
     _dlName = null;
+    _dlTotal = 0;
+    _dlGot = 0;
+    _transfer = null;
+    _dlWatch.stop();
     _dlBuf.clear();
     _onChanged();
   }
