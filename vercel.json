@@ -1,13 +1,13 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "installCommand": "if [ ! -d flutter ]; then git clone https://github.com/flutter/flutter.git -b stable --depth 1; fi",
-  "buildCommand": "./flutter/bin/flutter pub get && ./flutter/bin/flutter build web --release",
+  "buildCommand": "./flutter/bin/flutter pub get && ./flutter/bin/flutter build web --release --no-web-resources-cdn",
   "outputDirectory": "build/web",
   "headers": [
     {
       "source": "/(index.html|flutter_service_worker.js|flutter_bootstrap.js)",
       "headers": [
-        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
+        { "key": "Cache-Control", "value": "public, max-age=0, must-revalidate" }
       ]
     }
   ],

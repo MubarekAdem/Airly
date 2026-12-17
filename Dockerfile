@@ -10,7 +10,7 @@ COPY web/ web/
 COPY assets/ assets/
 COPY tool/serve_web.dart tool/serve_web.dart
 
-RUN flutter build web --release && dart compile exe tool/serve_web.dart -o /app/server
+RUN flutter build web --release --no-web-resources-cdn && dart compile exe tool/serve_web.dart -o /app/server
 
 FROM debian:bookworm-slim
 
