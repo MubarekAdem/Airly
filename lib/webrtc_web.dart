@@ -197,8 +197,8 @@ Future<void> _waitIce(web.RTCPeerConnection pc) async {
   await c.future.timeout(const Duration(seconds: 3), onTimeout: () {});
 }
 
-void _triggerBlobDownload(String name, List<int> bytes) {
-  final blob = web.Blob([Uint8List.fromList(bytes).toJS].toJS);
+void _triggerBlobDownload(String name, List<JSUint8Array> parts) {
+  final blob = web.Blob(parts.toJS);
   final url = web.URL.createObjectURL(blob);
   final a = web.document.createElement('a') as web.HTMLAnchorElement;
   a.href = url;
@@ -207,7 +207,10 @@ void _triggerBlobDownload(String name, List<int> bytes) {
   web.document.body?.append(a);
   a.click();
   a.remove();
-  web.URL.revokeObjectURL(url);
+  Future<void>.delayed(
+    const Duration(seconds: 10),
+    () => web.URL.revokeObjectURL(url),
+  );
 }
 
 String _fmtSize(int n) {
@@ -220,61 +223,75 @@ String _fmtSize(int n) {
   return '${v.toStringAsFixed(i == 0 ? 0 : 1)} ${['B', 'KB', 'MB', 'GB', 'TB'][i]}';
 }
 
-Future<void> _sendBytes(
+Future<void> _sendXFile(
   web.RTCDataChannel ch,
-  Uint8List bytes,
+  XFile file,
+  int total,
   void Function(int sent, int total, int ms)? onProgress,
 ) async {
+  const int sliceSize = 1024 * 1024; // 1 MB slice via Blob.slice
   var offset = 0;
   var maxSent = 0;
   var chunks = 0;
   var lastUi = -200;
   final watch = Stopwatch()..start();
-  while (offset < bytes.length) {
-    if (ch.readyState != 'open') {
-      throw Exception('Connection closed.');
+
+  while (offset < total) {
+    final sliceEnd = (offset + sliceSize < total) ? offset + sliceSize : total;
+    final builder = BytesBuilder(copy: false);
+    await for (final part in file.openRead(offset, sliceEnd)) {
+      builder.add(part);
     }
-    while (ch.bufferedAmount > 262144) {
-      await Future<void>.delayed(const Duration(milliseconds: 10));
+    final slice = builder.takeBytes();
+    var pos = 0;
+    while (pos < slice.length) {
       if (ch.readyState != 'open') {
         throw Exception('Connection closed.');
       }
-      final acked = (offset - ch.bufferedAmount).clamp(0, bytes.length);
+      while (ch.bufferedAmount > 262144) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        if (ch.readyState != 'open') {
+          throw Exception('Connection closed.');
+        }
+        final acked = (offset + pos - ch.bufferedAmount).clamp(0, total);
+        if (acked > maxSent) maxSent = acked;
+        final ms = watch.elapsedMilliseconds;
+        if (ms - lastUi >= 150) {
+          lastUi = ms;
+          onProgress?.call(maxSent, total, ms);
+        }
+      }
+      final end = (pos + _chunkSize < slice.length)
+          ? pos + _chunkSize
+          : slice.length;
+      ch.send(slice.sublist(pos, end).toJS);
+      pos = end;
+      chunks++;
+      final acked = (offset + pos - ch.bufferedAmount).clamp(0, total);
       if (acked > maxSent) maxSent = acked;
       final ms = watch.elapsedMilliseconds;
       if (ms - lastUi >= 150) {
         lastUi = ms;
-        onProgress?.call(maxSent, bytes.length, ms);
+        onProgress?.call(maxSent, total, ms);
+        await Future<void>.delayed(Duration.zero);
+      } else if (chunks % 16 == 0) {
+        await Future<void>.delayed(Duration.zero);
       }
     }
-    final end = (offset + _chunkSize < bytes.length)
-        ? offset + _chunkSize
-        : bytes.length;
-    ch.send(bytes.sublist(offset, end).toJS);
-    offset = end;
-    chunks++;
-    final acked = (offset - ch.bufferedAmount).clamp(0, bytes.length);
-    if (acked > maxSent) maxSent = acked;
-    final ms = watch.elapsedMilliseconds;
-    if (ms - lastUi >= 150) {
-      lastUi = ms;
-      onProgress?.call(maxSent, bytes.length, ms);
-      await Future<void>.delayed(Duration.zero);
-    } else if (chunks % 16 == 0) {
-      await Future<void>.delayed(Duration.zero);
-    }
+    offset = sliceEnd;
   }
+
   while (ch.bufferedAmount > 0 && ch.readyState == 'open') {
     await Future<void>.delayed(const Duration(milliseconds: 15));
-    final acked = (bytes.length - ch.bufferedAmount).clamp(0, bytes.length);
+    final acked = (total - ch.bufferedAmount).clamp(0, total);
     if (acked > maxSent) maxSent = acked;
     final ms = watch.elapsedMilliseconds;
     if (ms - lastUi >= 150) {
       lastUi = ms;
-      onProgress?.call(maxSent, bytes.length, ms);
+      onProgress?.call(maxSent, total, ms);
     }
   }
-  onProgress?.call(bytes.length, bytes.length, watch.elapsedMilliseconds);
+  onProgress?.call(total, total, watch.elapsedMilliseconds);
 }
 
 class WebRtcHost {
@@ -481,17 +498,17 @@ class WebRtcHost {
             _sendQueue.removeAt(0);
             continue;
           }
-          final bytes = await file.readAsBytes();
+          final total = await file.length();
           ch.send(
             jsonEncode({
               'type': 'file-start',
               'id': nextId,
               'name': file.name,
-              'size': bytes.length,
+              'size': total,
             }).toJS,
           );
           try {
-            await _sendBytes(ch, bytes, (sent, total, ms) {
+            await _sendXFile(ch, file, total, (sent, total, ms) {
               _transfer = (
                 title: 'Sending ${file.name}',
                 ratio: total > 0 ? sent / total : null,
@@ -577,7 +594,7 @@ class WebRtcHost {
   }
 
   void downloadReceived(({String name, int size, List<int> bytes}) item) {
-    _triggerBlobDownload(item.name, item.bytes);
+    _triggerBlobDownload(item.name, [Uint8List.fromList(item.bytes).toJS]);
   }
 
   Future<void> _sendList() async {
@@ -639,7 +656,7 @@ class WebRtcGuest {
   int _dlGot = 0;
   int _dlLastUi = -200;
   final Stopwatch _dlWatch = Stopwatch();
-  final BytesBuilder _dlBuf = BytesBuilder(copy: false);
+  final List<JSUint8Array> _dlParts = [];
   ({String title, double? ratio, String speed})? _transfer;
 
   bool get connected => _connected;
@@ -682,20 +699,21 @@ class WebRtcGuest {
               _onControl(msg);
             } else if (data.isA<JSArrayBuffer>()) {
               if (_dlName != null) {
-                final chunk = (data as JSArrayBuffer).toDart.asUint8List();
-                _dlBuf.add(chunk);
-                _dlGot += chunk.length;
+                final view = Uint8List.view((data as JSArrayBuffer).toDart);
+                _dlParts.add(view.toJS);
+                _dlGot += view.length;
                 final ms = _dlWatch.elapsedMilliseconds;
-                if (ms - _dlLastUi >= 120 ||
+                if (ms - _dlLastUi >= 150 ||
                     (_dlTotal > 0 && _dlGot >= _dlTotal)) {
                   _dlLastUi = ms;
+                  final shown = _dlTotal > 0 ? _dlGot.clamp(0, _dlTotal) : _dlGot;
                   _transfer = (
                     title: 'Saving $_dlName',
                     ratio: _dlTotal > 0
-                        ? (_dlGot / _dlTotal).clamp(0.0, 1.0)
+                        ? (shown / _dlTotal).clamp(0.0, 1.0)
                         : null,
                     speed:
-                        '${_fmtSize(_dlGot)} of ${_fmtSize(_dlTotal)} · ${_fmtSize(_dlGot * 1000 ~/ (ms + 1))}/s',
+                        '${_fmtSize(shown)} of ${_fmtSize(_dlTotal)} · ${_fmtSize(shown * 1000 ~/ (ms + 1))}/s',
                   );
                   _onChanged();
                 }
@@ -777,7 +795,7 @@ class WebRtcGuest {
       _dlWatch
         ..reset()
         ..start();
-      _dlBuf.clear();
+      _dlParts.clear();
       _transfer = (
         title: 'Saving $_dlName',
         ratio: _dlTotal > 0 ? 0.0 : null,
@@ -786,11 +804,12 @@ class WebRtcGuest {
       _onChanged();
     } else if (type == 'file-end' && _dlName != null) {
       final name = _dlName!;
-      final bytes = _dlBuf.takeBytes();
+      final parts = List<JSUint8Array>.of(_dlParts);
+      _dlParts.clear();
       _dlName = null;
       _dlWatch.stop();
       _transfer = null;
-      _triggerBlobDownload(name, bytes);
+      _triggerBlobDownload(name, parts);
       _onChanged();
     }
   }
@@ -807,16 +826,16 @@ class WebRtcGuest {
     if (ch == null || ch.readyState != 'open') {
       throw Exception('Not connected to host.');
     }
-    final bytes = await file.readAsBytes();
+    final total = await file.length();
     ch.send(
       jsonEncode({
         'type': 'put-start',
         'name': file.name,
-        'size': bytes.length,
+        'size': total,
       }).toJS,
     );
     try {
-      await _sendBytes(ch, bytes, (sent, total, ms) {
+      await _sendXFile(ch, file, total, (sent, total, ms) {
         _transfer = (
           title: 'Sending ${file.name}',
           ratio: total > 0 ? sent / total : null,
@@ -848,7 +867,7 @@ class WebRtcGuest {
     _dlGot = 0;
     _transfer = null;
     _dlWatch.stop();
-    _dlBuf.clear();
+    _dlParts.clear();
     _onChanged();
   }
 }
