@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
+import 'package:crypto/crypto.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:web/web.dart' as web;
 
@@ -51,6 +52,73 @@ Future<String?> _signalGet(String path) async {
           xhr.status == 200 && !text.trimLeft().startsWith('<') ? text : null,
         );
       }
+    }).toJS,
+  );
+  xhr.addEventListener(
+    'error',
+    ((web.Event _) {
+      if (!c.isCompleted) c.complete(null);
+    }).toJS,
+  );
+  xhr.send();
+  return c.future;
+}
+
+String _relayTopic(String kind, String pin) {
+  final day = DateTime.now().toUtc().toIso8601String().substring(0, 10);
+  final digest = sha256.convert(utf8.encode('airly:$kind:$pin:$day')).toString();
+  return 'airly-${kind[0]}-${digest.substring(0, 20)}';
+}
+
+Future<void> _relayPost(String topic, String body) async {
+  final c = Completer<void>();
+  final xhr = web.XMLHttpRequest();
+  xhr.open('POST', 'https://ntfy.sh/$topic');
+  xhr.timeout = 8000;
+  xhr.addEventListener(
+    'load',
+    ((web.Event _) {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        if (!c.isCompleted) c.complete();
+      } else if (!c.isCompleted) {
+        c.completeError(Exception('Relay error ${xhr.status}'));
+      }
+    }).toJS,
+  );
+  xhr.addEventListener(
+    'error',
+    ((web.Event _) {
+      if (!c.isCompleted) c.completeError(Exception('Relay network error'));
+    }).toJS,
+  );
+  xhr.send(body.toJS);
+  return c.future;
+}
+
+Future<String?> _relayPoll(String topic) async {
+  final c = Completer<String?>();
+  final xhr = web.XMLHttpRequest();
+  xhr.open('GET', 'https://ntfy.sh/$topic/json?poll=1&since=30m');
+  xhr.timeout = 8000;
+  xhr.addEventListener(
+    'load',
+    ((web.Event _) {
+      if (c.isCompleted) return;
+      if (xhr.status != 200) {
+        c.complete(null);
+        return;
+      }
+      String? latest;
+      for (final line in const LineSplitter().convert(xhr.responseText)) {
+        if (line.trim().isEmpty) continue;
+        try {
+          final obj = jsonDecode(line) as Map;
+          if (obj['event'] == 'message' && obj['message'] is String) {
+            latest = obj['message'] as String;
+          }
+        } catch (_) {}
+      }
+      c.complete(latest);
     }).toJS,
   );
   xhr.addEventListener(
@@ -155,6 +223,7 @@ class WebRtcHost {
   String? _offerCode;
   String? _roomId;
   Timer? _answerPoll;
+  web.EventSource? _relayEvents;
   bool _connected = false;
   bool _uploads = false;
 
@@ -238,7 +307,32 @@ class WebRtcHost {
         }
       });
     } catch (_) {
-      _roomId = null;
+      try {
+        await _relayPost(_relayTopic('offer', id), _offerCode!);
+        _roomId = id;
+        final es = _relayEvents = web.EventSource(
+          'https://ntfy.sh/${_relayTopic('answer', id)}/sse?since=10m',
+        );
+        es.addEventListener(
+          'message',
+          ((web.MessageEvent e) async {
+            if (_connected || _pc != pc) {
+              es.close();
+              return;
+            }
+            try {
+              final obj = jsonDecode((e.data as JSString).toDart) as Map;
+              final answer = obj['message'] as String?;
+              if (answer != null && answer.trim().startsWith('airly-answer:')) {
+                es.close();
+                await acceptAnswer(answer);
+              }
+            } catch (_) {}
+          }).toJS,
+        );
+      } catch (_) {
+        _roomId = null;
+      }
     }
     _log('Session ready');
     _onChanged();
@@ -372,6 +466,8 @@ class WebRtcHost {
   Future<void> stop() async {
     _answerPoll?.cancel();
     _answerPoll = null;
+    _relayEvents?.close();
+    _relayEvents = null;
     _ch?.close();
     _pc?.close();
     _ch = null;
@@ -471,15 +567,24 @@ class WebRtcGuest {
   }
 
   Future<void> joinRoom(String roomId) async {
-    final offer = await _signalGet('/signal/$roomId/offer');
+    var usedRelay = false;
+    var offer = await _signalGet('/signal/$roomId/offer');
+    if (offer == null || !offer.trim().startsWith('airly-offer:')) {
+      offer = await _relayPoll(_relayTopic('offer', roomId));
+      usedRelay = true;
+    }
     if (offer == null || !offer.trim().startsWith('airly-offer:')) {
       throw Exception(
-        'Session not found. Scan the QR code or paste the full session link.',
+        'Session not found. Check the PIN or scan the QR code again.',
       );
     }
     await joinOffer(offer);
     if (_answerCode != null) {
-      await _signalPost('/signal/$roomId/answer', _answerCode!);
+      if (usedRelay) {
+        await _relayPost(_relayTopic('answer', roomId), _answerCode!);
+      } else {
+        await _signalPost('/signal/$roomId/answer', _answerCode!);
+      }
     }
   }
 
