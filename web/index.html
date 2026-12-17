@@ -164,16 +164,17 @@
       </div>
       <h1 id="loader-title" class="title">Preparing Airly</h1>
       <div class="meta">
-        <span id="loader-status">Loading Flutter Web</span>
+        <span id="loader-status">Loading Airly</span>
         <span id="loader-pct" class="pct">0%</span>
       </div>
       <div class="track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="loader-bar-role">
         <div id="loader-fill" class="fill"></div>
       </div>
       <div id="loader-actions" class="actions">
-        <button id="install-btn" class="btn btn-ink" hidden>Install Airly</button>
+        <button id="install-btn" class="btn btn-ink">Install Airly</button>
         <button id="continue-btn" class="btn btn-quiet">Open Airly</button>
       </div>
+      <p id="install-note" class="meta" style="margin-top:12px;margin-bottom:0" hidden></p>
     </main>
   </div>
 
@@ -188,6 +189,7 @@
       const actions = document.getElementById('loader-actions');
       const installBtn = document.getElementById('install-btn');
       const continueBtn = document.getElementById('continue-btn');
+      const installNote = document.getElementById('install-note');
 
       const hash = window.location.hash || '';
       const autoEnter =
@@ -208,7 +210,7 @@
         if (label) status.textContent = label;
       }
 
-      setProgress(10, autoEnter ? 'Connecting to session' : 'Loading Flutter Web');
+      setProgress(10, autoEnter ? 'Connecting to session' : 'Loading Airly');
 
       const ticker = setInterval(() => {
         if (finished) return;
@@ -228,13 +230,7 @@
 
       function updateInstallUi() {
         if (!finished || autoEnter) return;
-        if (deferredPrompt) {
-          installBtn.hidden = false;
-          continueBtn.className = 'btn btn-quiet';
-        } else {
-          installBtn.hidden = true;
-          continueBtn.className = 'btn btn-ink';
-        }
+        installBtn.hidden = false;
       }
 
       window.addEventListener('beforeinstallprompt', (e) => {
@@ -263,7 +259,13 @@
       });
 
       installBtn.addEventListener('click', async () => {
-        if (!deferredPrompt) return;
+        if (!deferredPrompt) {
+          installNote.hidden = false;
+          installNote.textContent =
+            'Use your browser menu (Install app / Add to Home Screen). Automatic prompts require HTTPS or localhost.';
+          return;
+        }
+        installNote.hidden = true;
         installBtn.disabled = true;
         deferredPrompt.prompt();
         const choice = await deferredPrompt.userChoice;

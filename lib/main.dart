@@ -238,6 +238,17 @@ class _Home extends State<Home> {
 
   Future<void> join() async {
     final raw = address.text.trim();
+    if (isWeb && RegExp(r'^\d{6}$').hasMatch(raw)) {
+      task = 'Connecting to host…';
+      update();
+      handled.clear();
+      autoReceive = false;
+      filter = '';
+      remote = [];
+      allowed = false;
+      await rtcGuest.joinRoom(raw);
+      return;
+    }
     if (isWeb && raw.contains('#join=')) {
       final idx = raw.indexOf('#join=');
       final roomId = raw.substring(idx + 6).trim();
@@ -255,7 +266,7 @@ class _Home extends State<Home> {
         (raw.startsWith('airly-offer:') ||
             raw.contains('#offer=') ||
             raw.contains('?offer='))) {
-      task = 'Creating WebRTC answer…';
+      task = 'Connecting…';
       update();
       handled.clear();
       autoReceive = false;
@@ -653,23 +664,21 @@ class _Home extends State<Home> {
                       color: violet,
                     ),
                   ),
-                  heading('Host in browser (WebRTC)'),
+                  heading('Start a session'),
                   const Text(
-                    'Share files directly browser-to-browser on the same Wi-Fi or hotspot without a native app.',
+                    'Connect both devices to the same Wi-Fi or hotspot. Keep Airly open while sharing.',
                   ),
                   const SizedBox(height: 16),
                   FilledButton.icon(
                     onPressed: busy
                         ? null
-                        : () => run('Creating WebRTC offer…', rtcHost.start),
+                        : () => run('Starting session…', rtcHost.start),
                     icon: const Icon(Icons.link),
-                    label: const Text('Start WebRTC session'),
+                    label: const Text('Start secure session'),
                   ),
                 ] else ...[
                   Text(
-                    rtcHost.connected
-                        ? '●   WebRTC connected'
-                        : '●   Waiting for guest answer',
+                    rtcHost.connected ? '●   Connected' : '●   Session active',
                     style: TextStyle(color: violet, fontWeight: FontWeight.bold),
                   ),
                   if (!rtcHost.connected && rtcHost.offerCode != null) ...[
@@ -685,6 +694,17 @@ class _Home extends State<Home> {
                         return Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
+                            if (rtcHost.roomId != null) ...[
+                              const SizedBox(height: 10),
+                              Text(
+                                'PIN   ${rtcHost.roomId}',
+                                style: const TextStyle(
+                                  fontSize: 28,
+                                  fontWeight: FontWeight.bold,
+                                  letterSpacing: 2,
+                                ),
+                              ),
+                            ],
                             Center(
                               child: Padding(
                                 padding: const EdgeInsets.symmetric(
@@ -697,7 +717,9 @@ class _Home extends State<Home> {
                                 ),
                               ),
                             ),
-                            const Text('Scan with your phone camera to join.'),
+                            const Text(
+                              'Scan with a camera or enter this PIN on the other device.',
+                            ),
                             SelectableText(
                               qrUrl,
                               style: const TextStyle(
@@ -724,7 +746,7 @@ class _Home extends State<Home> {
                               const Padding(
                                 padding: EdgeInsets.only(top: 4),
                                 child: Text(
-                                  'Open Airly via your LAN IP instead of localhost so another device can scan this link.',
+                                  'Open Airly using your device IP instead of localhost so another device can connect.',
                                   style: TextStyle(fontSize: 12),
                                 ),
                               ),
@@ -739,9 +761,9 @@ class _Home extends State<Home> {
                         enabled: !busy,
                         onChanged: (_) => setState(() {}),
                         decoration: InputDecoration(
-                          labelText: 'Paste guest answer code',
+                          labelText: 'Guest confirmation code',
                           suffixIcon: IconButton(
-                            tooltip: 'Paste answer',
+                            tooltip: 'Paste code',
                             icon: const Icon(Icons.content_paste_rounded),
                             onPressed: () async {
                               final value = await Clipboard.getData(
@@ -759,10 +781,10 @@ class _Home extends State<Home> {
                         onPressed: busy || rtcAnswer.text.trim().isEmpty
                             ? null
                             : () => run(
-                                'Connecting guest…',
+                                'Connecting…',
                                 () => rtcHost.acceptAnswer(rtcAnswer.text),
                               ),
-                        child: const Text('Connect guest'),
+                        child: const Text('Connect device'),
                       ),
                     ],
                   ],
@@ -940,7 +962,7 @@ class _Home extends State<Home> {
               heading(
                 peer == null && !rtcGuest.connected
                     ? (rtcGuest.answerCode != null
-                          ? 'Send answer to host'
+                          ? 'Finish connecting'
                           : 'Join a session')
                     : reconnecting
                     ? 'Reconnecting…'
@@ -959,7 +981,7 @@ class _Home extends State<Home> {
                     ),
                   ),
                   const Text(
-                    'Copy this answer code and paste it on the host to finish connecting.',
+                    'Share this confirmation code with the host to finish connecting.',
                   ),
                   TextButton.icon(
                     onPressed: () async {
@@ -968,12 +990,12 @@ class _Home extends State<Home> {
                       );
                       if (context.mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('Answer code copied')),
+                          const SnackBar(content: Text('Code copied')),
                         );
                       }
                     },
                     icon: const Icon(Icons.copy),
-                    label: const Text('Copy answer code'),
+                    label: const Text('Copy code'),
                   ),
                   TextButton(
                     onPressed: () => rtcGuest.close(),
@@ -1018,7 +1040,7 @@ class _Home extends State<Home> {
                   onSubmitted: (_) => run('Connecting', join),
                   decoration: InputDecoration(
                     labelText: isWeb
-                        ? 'Full Airly link or WebRTC offer'
+                        ? 'PIN or session link'
                         : 'Full Airly link',
                     suffixIcon: IconButton(
                       tooltip: 'Paste link',
@@ -1039,7 +1061,7 @@ class _Home extends State<Home> {
                     child: TextButton.icon(
                       onPressed: () => openInNewTab(address.text.trim()),
                       icon: const Icon(Icons.open_in_new, size: 18),
-                      label: const Text('Open host link to trust certificate'),
+                      label: const Text('Allow local certificate in new tab'),
                     ),
                   ),
                 const SizedBox(height: 16),
@@ -1050,9 +1072,7 @@ class _Home extends State<Home> {
                 ],
               ] else ...[
                 Text(
-                  rtcGuest.connected
-                      ? 'Connected via WebRTC'
-                      : peer!.authority,
+                  rtcGuest.connected ? 'Connected to host' : peer!.authority,
                 ),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
@@ -1092,10 +1112,16 @@ class _Home extends State<Home> {
             ],
             const SizedBox(height: 16),
             if (nearby.issue != null) Text(nearby.issue!),
-            const Text(
-              'TLS with a local certificate. Compare the verification code in Airly. Browsers may show a certificate warning.',
-              style: TextStyle(fontSize: 13),
-            ),
+            if (!isWeb)
+              const Text(
+                'TLS with a local certificate. Compare the verification code in Airly. Browsers may show a certificate warning.',
+                style: TextStyle(fontSize: 13),
+              )
+            else
+              const Text(
+                'Encrypted local transfer on your Wi-Fi or hotspot.',
+                style: TextStyle(fontSize: 13),
+              ),
           ],
         ),
       ),

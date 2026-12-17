@@ -125,12 +125,12 @@ Future<void> _sendBytes(web.RTCDataChannel ch, Uint8List bytes) async {
   var offset = 0;
   while (offset < bytes.length) {
     if (ch.readyState != 'open') {
-      throw Exception('WebRTC channel closed.');
+      throw Exception('Connection closed.');
     }
     while (ch.bufferedAmount > 262144) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
       if (ch.readyState != 'open') {
-        throw Exception('WebRTC channel closed.');
+        throw Exception('Connection closed.');
       }
     }
     final end = (offset + _chunkSize < bytes.length)
@@ -211,12 +211,10 @@ class WebRtcHost {
     await _waitIce(pc);
     final sdp = pc.localDescription?.sdp;
     if (sdp == null || sdp.isEmpty) {
-      throw Exception('Could not generate WebRTC offer.');
+      throw Exception('Could not start session.');
     }
     _offerCode = _encodeSignal('airly-offer', sdp);
-    final rng = Random.secure();
-    const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
-    final id = List.generate(8, (_) => chars[rng.nextInt(chars.length)]).join();
+    final id = Random.secure().nextInt(1000000).toString().padLeft(6, '0');
     _roomId = id;
     try {
       await _signalPost('/signal/$id/offer', _offerCode!);
@@ -243,7 +241,7 @@ class WebRtcHost {
       'open',
       ((web.Event _) {
         _connected = true;
-        _log('Guest connected via WebRTC');
+        _log('Device connected');
         _sendList();
         _onChanged();
       }).toJS,
@@ -252,7 +250,7 @@ class WebRtcHost {
       'close',
       ((web.Event _) {
         _connected = false;
-        _log('WebRTC guest disconnected');
+        _log('Device disconnected');
         _onChanged();
       }).toJS,
     );
@@ -307,7 +305,7 @@ class WebRtcHost {
 
   Future<void> acceptAnswer(String code) async {
     final pc = _pc;
-    if (pc == null) throw StateError('No active WebRTC session.');
+    if (pc == null) throw StateError('No active session.');
     final sdp = _decodeSignal('airly-answer', code);
     await pc
         .setRemoteDescription(
@@ -458,7 +456,7 @@ class WebRtcGuest {
     await _waitIce(pc);
     final answerSdp = pc.localDescription?.sdp;
     if (answerSdp == null || answerSdp.isEmpty) {
-      throw Exception('Could not generate WebRTC answer.');
+      throw Exception('Could not connect to session.');
     }
     _answerCode = _encodeSignal('airly-answer', answerSdp);
     _onChanged();
@@ -503,7 +501,7 @@ class WebRtcGuest {
   Future<void> sendFile(XFile file) async {
     final ch = _ch;
     if (ch == null || ch.readyState != 'open') {
-      throw Exception('Not connected via WebRTC.');
+      throw Exception('Not connected to host.');
     }
     final bytes = await file.readAsBytes();
     ch.send(

@@ -7,7 +7,7 @@ class Nearby {
   Future<void> advertise(int port) async {}
 
   Future<void> browse() async {
-    issue = 'Nearby discovery is unavailable in browsers. Paste the session link.';
+    issue = null;
     changed();
   }
 
