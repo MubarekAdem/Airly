@@ -1,38 +1,272 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-  <!--
-    If you are serving your web app in a path other than the root, change the
-    href value below to reflect the base path you are serving from.
-
-    The path provided below has to start and end with a slash "/" in order for
-    it to work correctly.
-
-    For more details:
-    * https://developer.mozilla.org/en-US/docs/Web/HTML/Element/base
-
-    This is a placeholder for base href that will be replaced by the value of
-    the `--base-href` argument provided to `flutter build`.
-  -->
   <base href="$FLUTTER_BASE_HREF">
 
   <meta charset="UTF-8">
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
-  <meta name="description" content="A new Flutter project.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Share files over Wi-Fi or a hotspot with native apps and browsers.">
+  <meta name="theme-color" content="#5943bb">
 
   <!-- iOS meta tags & icons -->
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
-  <meta name="apple-mobile-web-app-title" content="airly">
+  <meta name="apple-mobile-web-app-title" content="Airly">
   <link rel="apple-touch-icon" href="icons/Icon-192.png">
 
   <!-- Favicon -->
-  <link rel="icon" type="image/png" href="favicon.png"/>
+  <link rel="icon" type="image/png" href="favicon.png">
 
-  <title>airly</title>
+  <title>Airly</title>
   <link rel="manifest" href="manifest.json">
+
+  <style>
+    :root {
+      --paper: #faf8f2;
+      --ink: #24232c;
+      --muted: #605e69;
+      --accent: #5943bb;
+      --tint: #e8e3ff;
+      --card: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #19181d;
+        --ink: #faf8f2;
+        --muted: #c2bfcb;
+        --accent: #c9bcff;
+        --tint: #332e49;
+        --card: #25242b;
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    #airly-loader {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: var(--paper);
+      transition: opacity 0.25s ease, visibility 0.25s ease;
+    }
+    #airly-loader.done {
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+    }
+    .loader-card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--tint);
+      border-radius: 28px;
+      padding: 28px;
+      text-align: center;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.08);
+    }
+    .loader-logo {
+      width: 56px;
+      height: 56px;
+      border-radius: 15px;
+      margin-bottom: 12px;
+    }
+    .loader-card h1 {
+      margin: 0 0 6px;
+      font-size: 28px;
+      font-weight: 800;
+      letter-spacing: -0.04em;
+    }
+    .loader-status {
+      margin: 0 0 18px;
+      color: var(--muted);
+      font-size: 14px;
+    }
+    .progress-track {
+      width: 100%;
+      height: 10px;
+      background: rgba(89, 67, 187, 0.18);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      width: 0%;
+      height: 100%;
+      background: var(--accent);
+      border-radius: 999px;
+      transition: width 0.2s ease;
+    }
+    .progress-pct {
+      margin: 8px 0 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--accent);
+    }
+    .loader-actions {
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      margin-top: 20px;
+    }
+    .loader-actions.visible {
+      display: flex;
+    }
+    .btn {
+      appearance: none;
+      border: 0;
+      border-radius: 999px;
+      padding: 14px 20px;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+      transition: filter 0.15s ease;
+    }
+    .btn:hover { filter: brightness(0.93); }
+    .btn-primary {
+      background: var(--ink);
+      color: var(--paper);
+    }
+    @media (prefers-color-scheme: dark) {
+      .btn-primary {
+        background: var(--accent);
+        color: #19181d;
+      }
+    }
+    .btn-secondary {
+      background: var(--card);
+      color: var(--ink);
+    }
+    .install-hint {
+      margin: 4px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    [hidden] { display: none !important; }
+  </style>
 </head>
 <body>
+  <div id="airly-loader" aria-live="polite">
+    <div class="loader-card">
+      <img class="loader-logo" src="icons/Icon-192.png" alt="Airly">
+      <h1>Airly</h1>
+      <p id="loader-status" class="loader-status">Loading Flutter Web…</p>
+      <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="loader-bar-role">
+        <div id="loader-fill" class="progress-fill"></div>
+      </div>
+      <p id="loader-pct" class="progress-pct">0%</p>
+      <div id="loader-actions" class="loader-actions">
+        <button id="install-btn" class="btn btn-primary" hidden>Install Airly as App (PWA)</button>
+        <button id="continue-btn" class="btn btn-secondary">Continue in browser</button>
+        <p id="install-hint" class="install-hint" hidden>Use your browser menu to install or add to home screen.</p>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const loader = document.getElementById('airly-loader');
+      const fill = document.getElementById('loader-fill');
+      const role = document.getElementById('loader-bar-role');
+      const pct = document.getElementById('loader-pct');
+      const status = document.getElementById('loader-status');
+      const actions = document.getElementById('loader-actions');
+      const installBtn = document.getElementById('install-btn');
+      const continueBtn = document.getElementById('continue-btn');
+      const installHint = document.getElementById('install-hint');
+
+      const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+      let progress = 6;
+      let finished = false;
+      let deferredPrompt = null;
+
+      function setProgress(value, label) {
+        progress = Math.max(progress, Math.min(100, Math.round(value)));
+        fill.style.width = progress + '%';
+        role.setAttribute('aria-valuenow', String(progress));
+        pct.textContent = progress + '%';
+        if (label) status.textContent = label;
+      }
+
+      setProgress(10, 'Loading Flutter Web…');
+
+      const ticker = setInterval(() => {
+        if (finished) return;
+        if (progress < 45) {
+          setProgress(progress + 6, 'Loading Flutter Web…');
+        } else if (progress < 78) {
+          setProgress(progress + 3, 'Preparing Airly interface…');
+        } else if (progress < 90) {
+          setProgress(progress + 1, 'Starting app…');
+        }
+      }, 220);
+
+      function updateInstallUi() {
+        if (!finished) return;
+        if (deferredPrompt) {
+          installBtn.hidden = false;
+          installHint.hidden = true;
+        } else {
+          installBtn.hidden = true;
+          installHint.hidden = isStandalone;
+        }
+      }
+
+      function dismissLoader() {
+        loader.classList.add('done');
+        setTimeout(() => loader.remove(), 300);
+      }
+
+      window.addEventListener('beforeinstallprompt', (e) => {
+        e.preventDefault();
+        deferredPrompt = e;
+        updateInstallUi();
+      });
+
+      window.addEventListener('appinstalled', () => {
+        deferredPrompt = null;
+        status.textContent = 'Airly installed!';
+        dismissLoader();
+      });
+
+      window.addEventListener('flutter-first-frame', () => {
+        if (finished) return;
+        finished = true;
+        clearInterval(ticker);
+        setProgress(100, isStandalone ? 'Ready' : 'Flutter Web loaded');
+        if (isStandalone) {
+          setTimeout(dismissLoader, 250);
+        } else {
+          actions.classList.add('visible');
+          updateInstallUi();
+        }
+      });
+
+      installBtn.addEventListener('click', async () => {
+        if (!deferredPrompt) return;
+        installBtn.disabled = true;
+        deferredPrompt.prompt();
+        const choice = await deferredPrompt.userChoice;
+        deferredPrompt = null;
+        if (choice && choice.outcome === 'accepted') {
+          status.textContent = 'Installing Airly…';
+        } else {
+          installBtn.disabled = false;
+          updateInstallUi();
+        }
+      });
+
+      continueBtn.addEventListener('click', dismissLoader);
+    })();
+  </script>
+
   <script src="flutter_bootstrap.js" async></script>
 </body>
 </html>

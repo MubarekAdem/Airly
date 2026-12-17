@@ -1,11 +1,11 @@
 {
-    "name": "airly",
-    "short_name": "airly",
+    "name": "Airly",
+    "short_name": "Airly",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "background_color": "#faf8f2",
+    "theme_color": "#5943bb",
+    "description": "Share files over Wi-Fi or a hotspot with native apps and browsers.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [
