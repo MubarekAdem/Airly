@@ -226,6 +226,7 @@ Future<void> _sendBytes(
   void Function(int sent, int total, int ms)? onProgress,
 ) async {
   var offset = 0;
+  var maxSent = 0;
   var chunks = 0;
   var lastUi = -200;
   final watch = Stopwatch()..start();
@@ -238,6 +239,13 @@ Future<void> _sendBytes(
       if (ch.readyState != 'open') {
         throw Exception('Connection closed.');
       }
+      final acked = (offset - ch.bufferedAmount).clamp(0, bytes.length);
+      if (acked > maxSent) maxSent = acked;
+      final ms = watch.elapsedMilliseconds;
+      if (ms - lastUi >= 150) {
+        lastUi = ms;
+        onProgress?.call(maxSent, bytes.length, ms);
+      }
     }
     final end = (offset + _chunkSize < bytes.length)
         ? offset + _chunkSize
@@ -245,15 +253,28 @@ Future<void> _sendBytes(
     ch.send(bytes.sublist(offset, end).toJS);
     offset = end;
     chunks++;
+    final acked = (offset - ch.bufferedAmount).clamp(0, bytes.length);
+    if (acked > maxSent) maxSent = acked;
     final ms = watch.elapsedMilliseconds;
-    if (ms - lastUi >= 120 || offset == bytes.length) {
+    if (ms - lastUi >= 150) {
       lastUi = ms;
-      onProgress?.call(offset, bytes.length, ms);
+      onProgress?.call(maxSent, bytes.length, ms);
       await Future<void>.delayed(Duration.zero);
     } else if (chunks % 16 == 0) {
       await Future<void>.delayed(Duration.zero);
     }
   }
+  while (ch.bufferedAmount > 0 && ch.readyState == 'open') {
+    await Future<void>.delayed(const Duration(milliseconds: 15));
+    final acked = (bytes.length - ch.bufferedAmount).clamp(0, bytes.length);
+    if (acked > maxSent) maxSent = acked;
+    final ms = watch.elapsedMilliseconds;
+    if (ms - lastUi >= 150) {
+      lastUi = ms;
+      onProgress?.call(maxSent, bytes.length, ms);
+    }
+  }
+  onProgress?.call(bytes.length, bytes.length, watch.elapsedMilliseconds);
 }
 
 class WebRtcHost {
@@ -268,6 +289,8 @@ class WebRtcHost {
   web.XMLHttpRequest? _pipeXhr;
   bool _connected = false;
   bool _uploads = false;
+  bool _sending = false;
+  final List<String> _sendQueue = [];
 
   final List<XFile> _files = [];
   final Map<String, XFile> _byId = {};
@@ -444,35 +467,52 @@ class WebRtcHost {
     final type = msg['type'];
     if (type == 'get') {
       final id = msg['id'] as String?;
-      final file = id == null ? null : _byId[id];
-      final ch = _ch;
-      if (file == null || ch == null || ch.readyState != 'open') return;
-      final bytes = await file.readAsBytes();
-      ch.send(
-        jsonEncode({
-          'type': 'file-start',
-          'id': id,
-          'name': file.name,
-          'size': bytes.length,
-        }).toJS,
-      );
+      if (id == null || !_byId.containsKey(id)) return;
+      if (_sendQueue.contains(id)) return;
+      _sendQueue.add(id);
+      if (_sending) return;
+      _sending = true;
       try {
-        await _sendBytes(ch, bytes, (sent, total, ms) {
-          _transfer = (
-            title: 'Sending ${file.name}',
-            ratio: total > 0 ? sent / total : null,
-            speed:
-                '${_fmtSize(sent)} of ${_fmtSize(total)} · ${_fmtSize(sent * 1000 ~/ (ms + 1))}/s',
+        while (_sendQueue.isNotEmpty) {
+          final nextId = _sendQueue.first;
+          final file = _byId[nextId];
+          final ch = _ch;
+          if (file == null || ch == null || ch.readyState != 'open') {
+            _sendQueue.removeAt(0);
+            continue;
+          }
+          final bytes = await file.readAsBytes();
+          ch.send(
+            jsonEncode({
+              'type': 'file-start',
+              'id': nextId,
+              'name': file.name,
+              'size': bytes.length,
+            }).toJS,
           );
-          _onChanged();
-        });
+          try {
+            await _sendBytes(ch, bytes, (sent, total, ms) {
+              _transfer = (
+                title: 'Sending ${file.name}',
+                ratio: total > 0 ? sent / total : null,
+                speed:
+                    '${_fmtSize(sent)} of ${_fmtSize(total)} · ${_fmtSize(sent * 1000 ~/ (ms + 1))}/s',
+              );
+              _onChanged();
+            });
+          } finally {
+            _transfer = null;
+            _onChanged();
+          }
+          if (ch.readyState == 'open') {
+            ch.send(jsonEncode({'type': 'file-end', 'id': nextId}).toJS);
+            _log('Sent · ${file.name}');
+          }
+          _sendQueue.removeAt(0);
+        }
       } finally {
-        _transfer = null;
-        _onChanged();
-      }
-      if (ch.readyState == 'open') {
-        ch.send(jsonEncode({'type': 'file-end', 'id': id}).toJS);
-        _log('Sent · ${file.name}');
+        _sending = false;
+        _sendQueue.clear();
       }
     } else if (type == 'put-start' && _uploads) {
       _incomingName = (msg['name'] as String?) ?? 'upload';
@@ -571,6 +611,8 @@ class WebRtcHost {
     _roomId = null;
     _connected = false;
     _uploads = false;
+    _sending = false;
+    _sendQueue.clear();
     _incomingName = null;
     _incomingTotal = 0;
     _incomingGot = 0;
@@ -756,6 +798,7 @@ class WebRtcGuest {
   void requestFile(String id) {
     final ch = _ch;
     if (ch == null || ch.readyState != 'open') return;
+    if (_dlName != null) return;
     ch.send(jsonEncode({'type': 'get', 'id': id}).toJS);
   }
 
