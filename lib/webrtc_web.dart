@@ -18,7 +18,9 @@ Future<void> _signalPost(String path, String body) async {
   xhr.addEventListener(
     'load',
     ((web.Event _) {
-      if (xhr.status >= 200 && xhr.status < 300) {
+      if (xhr.status >= 200 &&
+          xhr.status < 300 &&
+          xhr.responseText.trim() == 'ok') {
         if (!c.isCompleted) c.complete();
       } else if (!c.isCompleted) {
         c.completeError(Exception('Signal error ${xhr.status}'));
@@ -44,7 +46,10 @@ Future<String?> _signalGet(String path) async {
     'load',
     ((web.Event _) {
       if (!c.isCompleted) {
-        c.complete(xhr.status == 200 ? xhr.responseText : null);
+        final text = xhr.responseText;
+        c.complete(
+          xhr.status == 200 && !text.trimLeft().startsWith('<') ? text : null,
+        );
       }
     }).toJS,
   );
@@ -215,22 +220,25 @@ class WebRtcHost {
     }
     _offerCode = _encodeSignal('airly-offer', sdp);
     final id = Random.secure().nextInt(1000000).toString().padLeft(6, '0');
-    _roomId = id;
     try {
       await _signalPost('/signal/$id/offer', _offerCode!);
+      _roomId = id;
       _answerPoll = Timer.periodic(const Duration(milliseconds: 700), (_) async {
         if (_connected || _pc != pc) {
           _answerPoll?.cancel();
           return;
         }
         final answer = await _signalGet('/signal/$id/answer');
-        if (answer != null && answer.isNotEmpty && _pc == pc && !_connected) {
+        if (answer != null &&
+            answer.trim().startsWith('airly-answer:') &&
+            _pc == pc &&
+            !_connected) {
           _answerPoll?.cancel();
           await acceptAnswer(answer);
         }
       });
     } catch (_) {
-      // Signaling endpoint unavailable; manual offerCode fallback still works.
+      _roomId = null;
     }
     _log('Session ready');
     _onChanged();
@@ -464,8 +472,10 @@ class WebRtcGuest {
 
   Future<void> joinRoom(String roomId) async {
     final offer = await _signalGet('/signal/$roomId/offer');
-    if (offer == null || offer.isEmpty) {
-      throw Exception('Session not found or expired.');
+    if (offer == null || !offer.trim().startsWith('airly-offer:')) {
+      throw Exception(
+        'Session not found. Scan the QR code or paste the full session link.',
+      );
     }
     await joinOffer(offer);
     if (_answerCode != null) {
