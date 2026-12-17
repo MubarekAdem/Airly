@@ -64,71 +64,16 @@ Future<String?> _signalGet(String path) async {
   return c.future;
 }
 
-String _relayTopic(String kind, String pin) {
+String _peerHostId(String pin) {
   final day = DateTime.now().toUtc().toIso8601String().substring(0, 10);
-  final digest = sha256.convert(utf8.encode('airly:$kind:$pin:$day')).toString();
-  return 'airly-${kind[0]}-${digest.substring(0, 20)}';
+  final digest = sha256.convert(utf8.encode('airly:$pin:$day')).toString();
+  return 'airly_${digest.substring(0, 20)}';
 }
 
-Future<void> _relayPost(String topic, String body) async {
-  final c = Completer<void>();
-  final xhr = web.XMLHttpRequest();
-  xhr.open('POST', 'https://ntfy.sh/$topic');
-  xhr.timeout = 8000;
-  xhr.addEventListener(
-    'load',
-    ((web.Event _) {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        if (!c.isCompleted) c.complete();
-      } else if (!c.isCompleted) {
-        c.completeError(Exception('Relay error ${xhr.status}'));
-      }
-    }).toJS,
-  );
-  xhr.addEventListener(
-    'error',
-    ((web.Event _) {
-      if (!c.isCompleted) c.completeError(Exception('Relay network error'));
-    }).toJS,
-  );
-  xhr.send(body.toJS);
-  return c.future;
-}
-
-Future<String?> _relayPoll(String topic) async {
-  final c = Completer<String?>();
-  final xhr = web.XMLHttpRequest();
-  xhr.open('GET', 'https://ntfy.sh/$topic/json?poll=1&since=30m');
-  xhr.timeout = 8000;
-  xhr.addEventListener(
-    'load',
-    ((web.Event _) {
-      if (c.isCompleted) return;
-      if (xhr.status != 200) {
-        c.complete(null);
-        return;
-      }
-      String? latest;
-      for (final line in const LineSplitter().convert(xhr.responseText)) {
-        if (line.trim().isEmpty) continue;
-        try {
-          final obj = jsonDecode(line) as Map;
-          if (obj['event'] == 'message' && obj['message'] is String) {
-            latest = obj['message'] as String;
-          }
-        } catch (_) {}
-      }
-      c.complete(latest);
-    }).toJS,
-  );
-  xhr.addEventListener(
-    'error',
-    ((web.Event _) {
-      if (!c.isCompleted) c.complete(null);
-    }).toJS,
-  );
-  xhr.send();
-  return c.future;
+String _randomId(String prefix) {
+  final rng = Random.secure();
+  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  return '$prefix${List.generate(12, (_) => chars[rng.nextInt(chars.length)]).join()}';
 }
 
 String _encodeSignal(String prefix, String sdp) {
@@ -223,7 +168,8 @@ class WebRtcHost {
   String? _offerCode;
   String? _roomId;
   Timer? _answerPoll;
-  web.EventSource? _relayEvents;
+  Timer? _wsHeartbeat;
+  web.WebSocket? _relayWs;
   bool _connected = false;
   bool _uploads = false;
 
@@ -308,29 +254,68 @@ class WebRtcHost {
       });
     } catch (_) {
       try {
-        await _relayPost(_relayTopic('offer', id), _offerCode!);
-        _roomId = id;
-        final es = _relayEvents = web.EventSource(
-          'https://ntfy.sh/${_relayTopic('answer', id)}/sse?since=10m',
+        final hostId = _peerHostId(id);
+        final tok = _randomId('t');
+        final ws = _relayWs = web.WebSocket(
+          'wss://0.peerjs.com/peerjs?key=peerjs&id=$hostId&token=$tok',
         );
-        es.addEventListener(
+        final opened = Completer<void>();
+        ws.addEventListener(
+          'open',
+          ((web.Event _) {
+            _wsHeartbeat = Timer.periodic(const Duration(seconds: 20), (_) {
+              if (ws.readyState == 1) {
+                ws.send(jsonEncode({'type': 'HEARTBEAT'}).toJS);
+              }
+            });
+          }).toJS,
+        );
+        ws.addEventListener(
+          'error',
+          ((web.Event _) {
+            if (!opened.isCompleted) {
+              opened.completeError(Exception('Signaling unavailable'));
+            }
+          }).toJS,
+        );
+        ws.addEventListener(
           'message',
           ((web.MessageEvent e) async {
-            if (_connected || _pc != pc) {
-              es.close();
-              return;
-            }
             try {
-              final obj = jsonDecode((e.data as JSString).toDart) as Map;
-              final answer = obj['message'] as String?;
-              if (answer != null && answer.trim().startsWith('airly-answer:')) {
-                es.close();
+              final msg = jsonDecode((e.data as JSString).toDart) as Map;
+              final type = msg['type'];
+              if (type == 'OPEN') {
+                if (!opened.isCompleted) opened.complete();
+                return;
+              }
+              final src = msg['src'] as String?;
+              final payload = msg['payload'];
+              if (src == null || payload is! Map) return;
+              if (payload['airly'] == 'hello' && ws.readyState == 1) {
+                ws.send(
+                  jsonEncode({
+                    'type': 'OFFER',
+                    'dst': src,
+                    'payload': {'airlyOffer': _offerCode},
+                  }).toJS,
+                );
+              } else if (payload['airlyAnswer'] is String &&
+                  !_connected &&
+                  _pc == pc) {
+                final answer = payload['airlyAnswer'] as String;
+                _wsHeartbeat?.cancel();
+                ws.close();
                 await acceptAnswer(answer);
               }
             } catch (_) {}
           }).toJS,
         );
+        await opened.future.timeout(const Duration(seconds: 6));
+        _roomId = id;
       } catch (_) {
+        _wsHeartbeat?.cancel();
+        _relayWs?.close();
+        _relayWs = null;
         _roomId = null;
       }
     }
@@ -466,8 +451,10 @@ class WebRtcHost {
   Future<void> stop() async {
     _answerPoll?.cancel();
     _answerPoll = null;
-    _relayEvents?.close();
-    _relayEvents = null;
+    _wsHeartbeat?.cancel();
+    _wsHeartbeat = null;
+    _relayWs?.close();
+    _relayWs = null;
     _ch?.close();
     _pc?.close();
     _ch = null;
@@ -567,24 +554,85 @@ class WebRtcGuest {
   }
 
   Future<void> joinRoom(String roomId) async {
-    var usedRelay = false;
-    var offer = await _signalGet('/signal/$roomId/offer');
-    if (offer == null || !offer.trim().startsWith('airly-offer:')) {
-      offer = await _relayPoll(_relayTopic('offer', roomId));
-      usedRelay = true;
-    }
-    if (offer == null || !offer.trim().startsWith('airly-offer:')) {
-      throw Exception(
-        'Session not found. Check the PIN or scan the QR code again.',
-      );
-    }
-    await joinOffer(offer);
-    if (_answerCode != null) {
-      if (usedRelay) {
-        await _relayPost(_relayTopic('answer', roomId), _answerCode!);
-      } else {
+    final localOffer = await _signalGet('/signal/$roomId/offer');
+    if (localOffer != null && localOffer.trim().startsWith('airly-offer:')) {
+      await joinOffer(localOffer);
+      if (_answerCode != null) {
         await _signalPost('/signal/$roomId/answer', _answerCode!);
       }
+      return;
+    }
+
+    final hostId = _peerHostId(roomId);
+    final guestId = _randomId('airly_g_');
+    final tok = _randomId('t');
+    final ws = web.WebSocket(
+      'wss://0.peerjs.com/peerjs?key=peerjs&id=$guestId&token=$tok',
+    );
+    final done = Completer<void>();
+    ws.addEventListener(
+      'error',
+      ((web.Event _) {
+        if (!done.isCompleted) {
+          done.completeError(
+            Exception('Session not found. Check the PIN or scan again.'),
+          );
+        }
+      }).toJS,
+    );
+    ws.addEventListener(
+      'message',
+      ((web.MessageEvent e) async {
+        try {
+          final msg = jsonDecode((e.data as JSString).toDart) as Map;
+          final type = msg['type'];
+          if (type == 'OPEN') {
+            ws.send(
+              jsonEncode({
+                'type': 'OFFER',
+                'dst': hostId,
+                'payload': {'airly': 'hello'},
+              }).toJS,
+            );
+            return;
+          }
+          if (type == 'ERROR') {
+            if (!done.isCompleted) {
+              done.completeError(
+                Exception('Session not found. Check the PIN or scan again.'),
+              );
+            }
+            return;
+          }
+          final payload = msg['payload'];
+          if (payload is Map && payload['airlyOffer'] is String) {
+            await joinOffer(payload['airlyOffer'] as String);
+            if (_answerCode != null && ws.readyState == 1) {
+              ws.send(
+                jsonEncode({
+                  'type': 'ANSWER',
+                  'dst': hostId,
+                  'payload': {'airlyAnswer': _answerCode},
+                }).toJS,
+              );
+            }
+            if (!done.isCompleted) done.complete();
+          }
+        } catch (err) {
+          if (!done.isCompleted) done.completeError(err);
+        }
+      }).toJS,
+    );
+    try {
+      await done.future.timeout(
+        const Duration(seconds: 10),
+        onTimeout: () => throw Exception(
+          'Session not found. Check the PIN or scan the QR code again.',
+        ),
+      );
+    } finally {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      ws.close();
     }
   }
 
