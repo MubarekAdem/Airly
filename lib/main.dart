@@ -1,19 +1,15 @@
-import 'package:desktop_drop/desktop_drop.dart';
-import 'package:file_picker/file_picker.dart' show FilePicker;
-import 'nearby.dart';
-import 'security.dart';
-import 'folders.dart';
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
+import 'package:desktop_drop/desktop_drop.dart';
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:file_selector/file_selector.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
-import 'transfer.dart';
+import 'bridge.dart';
+import 'nearby.dart';
+import 'security.dart';
 
 const ink = Color(0xff24232c),
     accent = Color(0xff5943bb),
@@ -65,15 +61,15 @@ class Home extends StatefulWidget {
 }
 
 class _Home extends State<Home> {
-  Airly? service;
+  final service = HostSession();
+  final peerClient = PeerSession();
   final address = TextEditingController();
   late final nearby = Nearby(update);
   FlowControl? flow;
   bool dragging = false;
-  var client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
   List<String> ips = [];
   String? ip;
-  bool host = true, busy = false, allowed = false;
+  bool host = !isWeb, busy = false, allowed = false;
   List remote = [];
   Uri? peer;
   String? error;
@@ -81,25 +77,10 @@ class _Home extends State<Home> {
   String filter = '';
   bool inbox = false;
   String speed = '';
-  Future<void> loadInbox() async {
-    final s = service!;
-    final listing = await s.folder
-        .list(followLinks: false)
-        .where((f) => f is File && !nameOf(f).startsWith('.'))
-        .cast<File>()
-        .toList();
-    listing.sort(
-      (a, b) => b.statSync().modified.compareTo(a.statSync().modified),
-    );
-    s.received
-      ..clear()
-      ..addAll(listing);
-    update();
-  }
 
-  void add(File file) {
-    final files = service!.files;
-    if (!files.values.any((f) => f.path == file.path)) files[nonce()] = file;
+  Future<void> loadInbox() async {
+    await service.loadInbox();
+    update();
   }
 
   double? progress;
@@ -114,20 +95,11 @@ class _Home extends State<Home> {
   }
 
   Future<void> init() async {
+    if (isWeb) return;
     try {
-      final root = Platform.isAndroid || Platform.isIOS
-          ? await getApplicationDocumentsDirectory()
-          : await getDownloadsDirectory() ??
-                await getApplicationDocumentsDirectory();
-      final dir = await Directory('${root.path}/Airly').create(recursive: true);
-      final image = await rootBundle.load('assets/branding/airly.png');
-      service = Airly(dir, update)
-        ..icon = image.buffer.asUint8List(
-          image.offsetInBytes,
-          image.lengthInBytes,
-        );
+      await service.init(update);
       await networks();
-      await loadInbox();
+      update();
     } catch (e) {
       error = e.toString();
       update();
@@ -135,12 +107,7 @@ class _Home extends State<Home> {
   }
 
   Future<void> networks() async {
-    ips = [
-      for (final n in await NetworkInterface.list(
-        type: InternetAddressType.IPv4,
-      ))
-        for (final a in n.addresses) a.address,
-    ];
+    ips = await service.listIps();
     ip = ips.firstOrNull;
     update();
   }
@@ -150,8 +117,8 @@ class _Home extends State<Home> {
     watcher?.cancel();
     nearby.close();
     flow?.cancel();
-    service?.stop();
-    client.close(force: true);
+    service.stop();
+    peerClient.close();
     address.dispose();
     super.dispose();
   }
@@ -175,44 +142,6 @@ class _Home extends State<Home> {
     }
   }
 
-  Future<HttpClientResponse> request(String path, [File? file]) async {
-    final req = await client.openUrl(
-      file == null ? 'GET' : 'PUT',
-      peer!.resolve(path),
-    );
-    req.followRedirects = false;
-    if (file != null) {
-      req.contentLength = await file.length();
-      await req.addStream(track(file.openRead(), req.contentLength));
-    }
-    final response = await req.close();
-    if (response.statusCode != 200) {
-      await response.drain<void>();
-      throw Exception('Check the session link and upload permissions.');
-    }
-    return response;
-  }
-
-  Stream<List<int>> track(Stream<List<int>> data, int total) async* {
-    final control = flow = FlowControl();
-    int bytes = 0;
-    update();
-    final elapsed = Stopwatch()..start();
-    final watch = Stopwatch()..start();
-    await for (final chunk in data) {
-      await control.check();
-      bytes += chunk.length;
-      if (total > 0 && (watch.elapsedMilliseconds > 100 || bytes == total)) {
-        progress = bytes / total;
-        speed =
-            '${size(bytes)} of ${size(total)} · ${size(bytes * 1000 ~/ (elapsed.elapsedMilliseconds + 1))}/s';
-        update();
-        watch.reset();
-      }
-      yield chunk;
-    }
-  }
-
   Timer? watcher;
   bool autoReceive = false, polling = false, reconnecting = false;
   final handled = <String>{};
@@ -221,7 +150,9 @@ class _Home extends State<Home> {
     if (source == null || busy || host || polling || !mounted) return;
     polling = true;
     try {
-      final data = await readList().timeout(const Duration(seconds: 8));
+      final data = await peerClient
+          .readList(source)
+          .timeout(const Duration(seconds: 8));
       if (!mounted || source != peer || busy || host) return;
       if (reconnecting ||
           allowed != (data['uploads'] == true) ||
@@ -256,171 +187,156 @@ class _Home extends State<Home> {
     }
   }
 
-  Future<Map> readList() async =>
-      jsonDecode(await utf8.decoder.bind(await request('list')).join());
   Future<void> join() async {
     final raw = address.text.trim();
     final uri = Uri.parse(raw.endsWith('/') ? raw : '$raw/');
     if (uri.scheme != 'https' ||
-        InternetAddress.tryParse(uri.host) == null ||
+        uri.host.isEmpty ||
         !uri.hasPort ||
         uri.userInfo.isNotEmpty) {
       throw const FormatException('Use the HTTPS address shown on the host.');
     }
-    final socket = await SecureSocket.connect(
-      uri.host,
-      uri.port,
-      context: SecurityContext(withTrustedRoots: false),
-      onBadCertificate: (_) => true,
-      timeout: const Duration(seconds: 8),
-    );
-    final hash = digest(socket.peerCertificate!.der);
-    socket.destroy();
-    if (!mounted) return;
-    String code = '';
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Verify host'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Check that this code matches the host before entering its PIN.',
-              ),
-              SelectableText(
-                shortCode(hash),
-                style: const TextStyle(fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 18),
-              TextField(
-                autofocus: true,
-                keyboardType: TextInputType.number,
-                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                obscureText: true,
-                maxLength: 6,
-                decoration: const InputDecoration(labelText: 'Session PIN'),
-                onChanged: (v) => code = v,
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Pair'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    if (code.length != 6) throw const FormatException('Enter six digits.');
-    client.close(force: true);
-    client = pinned(hash);
-    task = 'Waiting for approval on the host…';
-    update();
-    final req = await client.postUrl(Uri.parse('${uri.origin}/pair'));
-    req.followRedirects = false;
-    req.contentLength = 6;
-    req.write(code);
-    final res = await req.close().timeout(const Duration(seconds: 65));
-    if (res.statusCode != 200) {
-      await res.drain<void>();
-      throw Exception('Pairing failed. Check PIN and host approval.');
-    }
-    final token = await utf8.decoder.bind(res).join();
-    if (!RegExp(r'^[A-Za-z0-9_-]{24}$').hasMatch(token))
-      throw const FormatException('Invalid session');
-    peer = Uri.parse('${uri.origin}/$token/');
-    filter = '';
-    handled.clear();
-    autoReceive = false;
-    reconnecting = false;
     try {
-      final data = await readList().timeout(const Duration(seconds: 8));
-      remote = data['files'];
-      allowed = data['uploads'] == true;
-      watcher?.cancel();
-      watcher = Timer.periodic(const Duration(seconds: 2), (_) => syncFiles());
-    } catch (_) {
-      peer = null;
+      final nextPeer = await peerClient.join(
+        uri,
+        (hash) async {
+          if (!mounted) return null;
+          String code = '';
+          final ok = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: Text(hash == null ? 'Pair with host' : 'Verify host'),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      hash == null
+                          ? 'Enter the six digits shown on the host, then approve this device there.'
+                          : 'Check that this code matches the host before entering its PIN.',
+                    ),
+                    if (hash != null)
+                      SelectableText(
+                        shortCode(hash),
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                    const SizedBox(height: 18),
+                    TextField(
+                      autofocus: true,
+                      keyboardType: TextInputType.number,
+                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                      obscureText: true,
+                      maxLength: 6,
+                      decoration: const InputDecoration(
+                        labelText: 'Session PIN',
+                      ),
+                      onChanged: (v) => code = v,
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: const Text('Pair'),
+                ),
+              ],
+            ),
+          );
+          if (ok != true) return null;
+          return code;
+        },
+        (status) {
+          task = status;
+          update();
+        },
+      );
+      peer = nextPeer;
+      filter = '';
+      handled.clear();
+      autoReceive = false;
+      reconnecting = false;
+      try {
+        final data = await peerClient
+            .readList(nextPeer)
+            .timeout(const Duration(seconds: 8));
+        remote = data['files'];
+        allowed = data['uploads'] == true;
+        watcher?.cancel();
+        watcher = Timer.periodic(
+          const Duration(seconds: 2),
+          (_) => syncFiles(),
+        );
+      } catch (_) {
+        peer = null;
+        rethrow;
+      }
+    } catch (e) {
+      if (isCancelledJoin(e)) return;
       rethrow;
     }
   }
 
   Future<void> pick() async {
     final result = await openFiles();
-    await acceptPaths(result.map((e) => e.path));
+    await acceptXFiles(result);
   }
 
   Future<void> folder() async {
-    final uri = await FilePicker.pickDirectory();
-    if (uri == null) return;
-    if (Platform.isAndroid && uri.scheme == 'content') {
-      task = 'Packing folder';
+    final result = await service.pickFolders((s) {
+      task = s;
       update();
-      final path = await const MethodChannel(
-        'airly/folder',
-      ).invokeMethod<String>('pack', uri.toString());
-      if (path != null) await acceptPaths([path]);
-    } else {
-      await acceptPaths([uri.toFilePath()]);
-    }
+    });
+    if (result.isNotEmpty) await acceptXFiles(result);
   }
 
-  Future<void> acceptPaths(Iterable<String> paths) async {
-    for (final path in paths) {
-      File f = File(path);
-      if (await Directory(path).exists()) {
-        task = 'Packing folder · hidden files and links excluded';
-        update();
-        f = await pack(path, (await getTemporaryDirectory()).path);
-      }
-      if (!await f.exists())
-        throw const FileSystemException('This file is unavailable');
-      final filename = nameOf(f);
+  Future<void> acceptXFiles(Iterable<XFile> input) async {
+    final prepared = await service.prepareXFiles(input, (s) {
+      task = s;
+      update();
+    });
+    for (final xfile in prepared) {
       if (host) {
-        add(f);
+        service.addXFile(xfile);
       } else {
-        task = 'Sending ${filename}';
+        task = 'Sending ${xfile.name}';
         progress = 0;
         update();
-        final response = await request(
-          'upload?name=${Uri.encodeQueryComponent(filename)}',
-          f,
+        final control = flow = FlowControl();
+        await peerClient.uploadXFile(
+          peer!,
+          xfile,
+          service,
+          (p, s) {
+            progress = p;
+            speed = s;
+            update();
+          },
+          control,
         );
-        await response.drain<void>();
-        service!.log('Sent · ${filename}');
       }
     }
   }
 
   Future<void> save(Map f) async {
-    final name = f['name'] as String;
-    if (name.startsWith('.') ||
-        name.isEmpty ||
-        RegExp(r'[\\/:*?"<>|\x00-\x1f]').hasMatch(name))
-      throw const FormatException('Invalid file name');
-    final dir = service!.folder.path;
-    final tmp = File('$dir/.${nonce()}.part');
-    try {
-      final res = await request(Uri.encodeComponent(f['id']));
-      await track(res, res.contentLength).pipe(tmp.openWrite());
-      var dest = File('$dir/$name');
-      if (await dest.exists()) dest = File('$dir/${nonce()}-$name');
-      await tmp.rename(dest.path);
-      handled.add(f['id']);
-      service!.received.insert(0, dest);
-      service!.log('Saved · ${nameOf(dest)}');
-    } finally {
-      if (await tmp.exists()) await tmp.delete();
-    }
+    final control = flow = FlowControl();
+    await peerClient.saveFile(
+      peer!,
+      f,
+      service,
+      (p, s) {
+        progress = p;
+        speed = s;
+        update();
+      },
+      control,
+      handled,
+    );
   }
 
   Widget heading(String label) => Padding(
@@ -436,7 +352,7 @@ class _Home extends State<Home> {
   );
   bool imageFile(String n) =>
       RegExp(r'\.(png|jpe?g|webp|gif|bmp)$', caseSensitive: false).hasMatch(n);
-  Widget preview(String name, File? file) {
+  Widget preview(String name, LocalItem? item) {
     final ext = name.split('.').last.toLowerCase();
     final icon = imageFile(name)
         ? Icons.landscape_outlined
@@ -448,6 +364,14 @@ class _Home extends State<Home> {
             _ => Icons.description_outlined,
           };
     final fallback = Icon(icon, color: accent);
+    final img = item != null && imageFile(name)
+        ? buildLocalImage(
+            item,
+            fit: BoxFit.cover,
+            cacheWidth: 128,
+            errorBuilder: (_, __, ___) => fallback,
+          )
+        : null;
     return Container(
       width: 48,
       height: 48,
@@ -456,36 +380,31 @@ class _Home extends State<Home> {
         color: tint,
         borderRadius: BorderRadius.circular(13),
       ),
-      child: file != null && imageFile(name)
-          ? Image.file(
-              file,
-              fit: BoxFit.cover,
-              cacheWidth: 128,
-              errorBuilder: (_, __, ___) => fallback,
-            )
-          : fallback,
+      child: img ?? fallback,
     );
   }
 
-  Widget row(String name, int bytes, VoidCallback onTap, {File? file}) =>
+  Widget row(String name, int bytes, VoidCallback onTap, {LocalItem? item}) =>
       ListTile(
         contentPadding: EdgeInsets.zero,
-        leading: preview(name, file),
-        onTap: file != null && imageFile(name)
+        leading: preview(name, item),
+        onTap: item != null && imageFile(name) && !isWeb
             ? () => showDialog<void>(
                 context: context,
                 builder: (ctx) => Dialog(
                   child: Stack(
                     children: [
                       InteractiveViewer(
-                        child: Image.file(
-                          file,
-                          cacheWidth: 1600,
-                          errorBuilder: (_, __, ___) => const Padding(
-                            padding: EdgeInsets.all(40),
-                            child: Text('Preview unavailable'),
-                          ),
-                        ),
+                        child:
+                            buildLocalImage(
+                              item,
+                              cacheWidth: 1600,
+                              errorBuilder: (_, __, ___) => const Padding(
+                                padding: EdgeInsets.all(40),
+                                child: Text('Preview unavailable'),
+                              ),
+                            ) ??
+                            const SizedBox.shrink(),
                       ),
                       Positioned(
                         right: 4,
@@ -506,17 +425,16 @@ class _Home extends State<Home> {
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (inbox && Platform.isAndroid && file != null)
+            if (inbox && isAndroid && item != null)
               IconButton(
                 tooltip: 'Save a copy',
                 icon: const Icon(Icons.save_alt),
                 onPressed: busy
                     ? null
-                    : () => run('Exporting', () async {
-                        await const MethodChannel(
-                          'airly/export',
-                        ).invokeMethod<bool>('save', file.path);
-                      }),
+                    : () => run(
+                        'Exporting',
+                        () => service.exportAndroidCopy(item),
+                      ),
               ),
             IconButton(
               tooltip: inbox
@@ -602,27 +520,27 @@ class _Home extends State<Home> {
     alignment: WrapAlignment.center,
     children: [
       FilledButton.icon(
-        onPressed: busy || service == null
+        onPressed: busy || !service.isReady
             ? null
             : () => run('Choosing files', pick),
         icon: Icon(host ? Icons.add : Icons.upload),
         label: Text(host ? 'Add files' : 'Send to host'),
       ),
-      OutlinedButton.icon(
-        onPressed: busy || service == null
-            ? null
-            : () => run('Choosing folder', folder),
-        icon: const Icon(Icons.create_new_folder_outlined),
-        label: const Text('Folder ZIP'),
-      ),
+      if (!isWeb)
+        OutlinedButton.icon(
+          onPressed: busy || !service.isReady
+              ? null
+              : () => run('Choosing folder', folder),
+          icon: const Icon(Icons.create_new_folder_outlined),
+          label: const Text('Folder ZIP'),
+        ),
     ],
   );
   @override
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final violet = dark ? const Color(0xffc9bcff) : accent;
-    final s = service;
-    final link = s?.link;
+    final link = service.link;
     final wide = MediaQuery.sizeOf(context).width >= 820;
     final panel = Material(
       color: dark ? const Color(0xff332e49) : tint,
@@ -633,7 +551,20 @@ class _Home extends State<Home> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             if (host) ...[
-              if (link == null) ...[
+              if (!service.supported) ...[
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Icon(
+                    Icons.wifi_tethering_off_rounded,
+                    size: 60,
+                    color: violet,
+                  ),
+                ),
+                heading('Hosting requires the native app'),
+                const Text(
+                  'Browsers cannot open a local HTTPS server. Use the desktop or mobile Airly app to host, and use Join here to receive or upload files.',
+                ),
+              ] else if (link == null) ...[
                 Align(
                   alignment: Alignment.centerLeft,
                   child: Icon(
@@ -673,8 +604,8 @@ class _Home extends State<Home> {
                   onPressed: busy || ip == null
                       ? null
                       : () => run('Creating an encrypted session…', () async {
-                          await s!.start(ip!);
-                          await nearby.advertise(s.server!.port);
+                          await service.start(ip!);
+                          await nearby.advertise(service.port!);
                         }),
                   icon: const Icon(Icons.link),
                   label: const Text('Start secure session'),
@@ -686,36 +617,38 @@ class _Home extends State<Home> {
                 ),
                 const SizedBox(height: 10),
                 Text(
-                  'PIN   ${s!.pin}',
+                  'PIN   ${service.pin}',
                   style: const TextStyle(
                     fontSize: 28,
                     fontWeight: FontWeight.bold,
                     letterSpacing: 2,
                   ),
                 ),
-                SelectableText('Verify  ${shortCode(s.fingerprint)}'),
-                for (final entry in s.pending.entries) ...[
+                SelectableText('Verify  ${shortCode(service.fingerprint)}'),
+                for (final entry in service.pending.entries) ...[
                   Text('Allow ${entry.key} to connect?'),
                   Wrap(
                     children: [
                       FilledButton(
                         onPressed: () {
-                          if (!entry.value.isCompleted)
+                          if (!entry.value.isCompleted) {
                             entry.value.complete(true);
+                          }
                         },
                         child: const Text('Allow'),
                       ),
                       TextButton(
                         onPressed: () {
-                          if (!entry.value.isCompleted)
+                          if (!entry.value.isCompleted) {
                             entry.value.complete(false);
+                          }
                         },
                         child: const Text('Deny'),
                       ),
                     ],
                   ),
                 ],
-                for (final g in s.guests.entries)
+                for (final g in service.guests.entries)
                   ListTile(
                     contentPadding: EdgeInsets.zero,
                     leading: const Icon(Icons.devices),
@@ -723,7 +656,8 @@ class _Home extends State<Home> {
                     trailing: IconButton(
                       tooltip: 'Revoke access',
                       icon: const Icon(Icons.link_off),
-                      onPressed: () => setState(() => s.guests.remove(g.key)),
+                      onPressed: () =>
+                          setState(() => service.revokeGuest(g.key)),
                     ),
                   ),
                 Center(
@@ -744,10 +678,11 @@ class _Home extends State<Home> {
                 TextButton.icon(
                   onPressed: () async {
                     await Clipboard.setData(ClipboardData(text: link));
-                    if (context.mounted)
+                    if (context.mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(
                         const SnackBar(content: Text('Link copied')),
                       );
+                    }
                   },
                   icon: const Icon(Icons.copy),
                   label: const Text('Copy link'),
@@ -755,13 +690,13 @@ class _Home extends State<Home> {
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Allow uploads'),
-                  value: s.uploads,
-                  onChanged: (v) => setState(() => s.uploads = v),
+                  value: service.uploads,
+                  onChanged: (v) => setState(() => service.uploads = v),
                 ),
                 FilledButton(
                   onPressed: () async {
                     await nearby.close();
-                    await s.stop();
+                    await service.stop();
                   },
                   child: const Text('End session'),
                 ),
@@ -775,38 +710,41 @@ class _Home extends State<Home> {
                     : 'Connected',
               ),
               if (peer == null) ...[
-                Row(
-                  children: [
-                    const Expanded(child: Text('Nearby hosts')),
-                    IconButton(
-                      tooltip: 'Search again',
-                      icon: const Icon(Icons.refresh),
-                      onPressed: () async {
-                        await nearby.close();
-                        await nearby.browse();
-                      },
-                    ),
-                  ],
-                ),
-                if (nearby.hosts.isEmpty)
-                  const Text('Looking for Airly on this network…'),
-                for (final entry in nearby.hosts.entries)
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: const Icon(Icons.devices_rounded),
-                    title: Text(entry.value, overflow: TextOverflow.ellipsis),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: busy
-                        ? null
-                        : () {
-                            address.text = entry.value;
-                            run('Connecting', join);
-                          },
+                if (!isWeb) ...[
+                  Row(
+                    children: [
+                      const Expanded(child: Text('Nearby hosts')),
+                      IconButton(
+                        tooltip: 'Search again',
+                        icon: const Icon(Icons.refresh),
+                        onPressed: () async {
+                          await nearby.close();
+                          await nearby.browse();
+                        },
+                      ),
+                    ],
                   ),
-                const SizedBox(height: 16),
+                  if (nearby.hosts.isEmpty)
+                    const Text('Looking for Airly on this network…'),
+                  for (final entry in nearby.hosts.entries)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.devices_rounded),
+                      title: Text(entry.value, overflow: TextOverflow.ellipsis),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: busy
+                          ? null
+                          : () {
+                              address.text = entry.value;
+                              run('Connecting', join);
+                            },
+                    ),
+                  const SizedBox(height: 16),
+                ],
                 TextField(
                   controller: address,
                   enabled: !busy,
+                  onChanged: isWeb ? (_) => setState(() {}) : null,
                   onSubmitted: (_) => run('Connecting', join),
                   decoration: InputDecoration(
                     labelText: 'Full Airly link',
@@ -815,13 +753,23 @@ class _Home extends State<Home> {
                       icon: const Icon(Icons.content_paste_rounded),
                       onPressed: () async {
                         final value = await Clipboard.getData('text/plain');
-                        if (mounted && value?.text != null)
-                          address.text = value!.text!;
+                        if (mounted && value?.text != null) {
+                          setState(() => address.text = value!.text!);
+                        }
                       },
                     ),
                   ),
                   keyboardType: TextInputType.url,
                 ),
+                if (isWeb && address.text.trim().startsWith('https://'))
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: () => openInNewTab(address.text.trim()),
+                      icon: const Icon(Icons.open_in_new, size: 18),
+                      label: const Text('Open host link to trust certificate'),
+                    ),
+                  ),
                 const SizedBox(height: 16),
                 FilledButton(
                   onPressed: busy ? null : () => run('Connecting', join),
@@ -832,8 +780,10 @@ class _Home extends State<Home> {
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Auto-receive'),
-                  subtitle: const Text(
-                    'Save current and new files to Inbox while in Join. Only enable for a trusted host.',
+                  subtitle: Text(
+                    isWeb
+                        ? 'Download current and new files in this browser while connected. Only enable for a trusted host.'
+                        : 'Save current and new files to Inbox while in Join. Only enable for a trusted host.',
                   ),
                   value: autoReceive,
                   onChanged: (v) {
@@ -870,16 +820,10 @@ class _Home extends State<Home> {
         ),
       ),
     );
-    final local = inbox
-        ? s?.received.toList() ?? <File>[]
-        : s?.files.values.toList() ?? <File>[];
+    final local = inbox ? service.receivedFiles : service.sharedFiles;
     final count = inbox || host ? local.length : remote.length;
     final total = inbox || host
-        ? local.fold<int>(
-            0,
-            (sum, f) =>
-                sum + f.statSync().size.clamp(0, 0x7fffffffffffffff).toInt(),
-          )
+        ? local.fold<int>(0, (sum, f) => sum + (f.size < 0 ? 0 : f.size))
         : remote.fold<int>(0, (sum, f) => sum + (f['size'] as int));
     bool matches(String name) =>
         name.toLowerCase().contains(filter.toLowerCase());
@@ -893,13 +837,12 @@ class _Home extends State<Home> {
           Text(speed),
           if (flow != null) controls(flow!),
         ],
-        if (s != null)
-          for (final t in s.active.entries) ...[
-            Text(t.value.title),
-            LinearProgressIndicator(value: t.value.ratio),
-            Text(t.value.speed),
-            controls(s.controls[t.key]!),
-          ],
+        for (final t in service.activeTransfers) ...[
+          Text(t.title),
+          LinearProgressIndicator(value: t.ratio),
+          Text(t.speed),
+          controls(t.control),
+        ],
         if (error != null)
           SelectableText(error!, style: const TextStyle(color: Colors.red)),
         Row(
@@ -929,7 +872,7 @@ class _Home extends State<Home> {
                 onPressed: busy
                     ? null
                     : () => setState(() {
-                        s!.files.clear();
+                        service.clearSharedFiles();
                         filter = '';
                       }),
                 child: const Text('Unshare all'),
@@ -966,7 +909,9 @@ class _Home extends State<Home> {
                   inbox
                       ? 'Received files will appear here.'
                       : host
-                      ? 'Choose what to share'
+                      ? (service.supported
+                            ? 'Choose what to share'
+                            : 'Switch to Join to connect')
                       : peer == null
                       ? 'Connect to see shared files.'
                       : 'Waiting for files',
@@ -976,7 +921,7 @@ class _Home extends State<Home> {
                   ),
                   textAlign: TextAlign.center,
                 ),
-                if (host && !inbox) ...[
+                if (host && !inbox && service.supported) ...[
                   const SizedBox(height: 6),
                   const Text(
                     'Drop files and folders here, or choose below',
@@ -984,7 +929,8 @@ class _Home extends State<Home> {
                   ),
                 ],
                 const SizedBox(height: 18),
-                if (!inbox && (host || allowed)) addButton(),
+                if (!inbox && ((host && service.supported) || (!host && allowed)))
+                  addButton(),
               ],
             ),
           ),
@@ -994,7 +940,8 @@ class _Home extends State<Home> {
               spacing: 10,
               runSpacing: 8,
               children: [
-                if (host || allowed) addButton(),
+                if ((host && service.supported) || (!host && allowed))
+                  addButton(),
                 if (!host)
                   OutlinedButton.icon(
                     onPressed: busy || visible.isEmpty
@@ -1016,11 +963,11 @@ class _Home extends State<Home> {
           TextField(
             key: ValueKey((host, inbox)),
             decoration: InputDecoration(
-              prefixIcon: Icon(Icons.search),
+              prefixIcon: const Icon(Icons.search),
               hintText: 'Search files',
               filled: true,
               fillColor: Theme.of(context).colorScheme.surface,
-              border: OutlineInputBorder(
+              border: const OutlineInputBorder(
                 borderSide: BorderSide.none,
                 borderRadius: BorderRadius.all(Radius.circular(16)),
               ),
@@ -1028,22 +975,22 @@ class _Home extends State<Home> {
             onChanged: (v) => setState(() => filter = v),
           ),
           if (host || inbox)
-            for (final f in local.where((f) => matches(nameOf(f))))
-              row(nameOf(f), f.statSync().size, () {
+            for (final f in local.where((f) => matches(f.name)))
+              row(f.name, f.size, () {
                 if (inbox) {
                   setState(() {
-                    add(f);
+                    service.addLocalItem(f);
                     inbox = false;
                     host = true;
                     filter = '';
                   });
                 } else {
                   setState(() {
-                    s!.files.removeWhere((_, file) => file == f);
-                    if (s.files.isEmpty) filter = '';
+                    service.removeSharedItem(f);
+                    if (service.sharedFiles.isEmpty) filter = '';
                   });
                 }
-              }, file: f),
+              }, item: f),
           if (!host && !inbox)
             for (final f in visible)
               row(
@@ -1052,7 +999,7 @@ class _Home extends State<Home> {
                 () => run('Saving ${f["name"]}', () => save(f)),
               ),
           if ((host || inbox)
-              ? !local.any((f) => matches(nameOf(f)))
+              ? !local.any((f) => matches(f.name))
               : visible.isEmpty)
             const Padding(
               padding: EdgeInsets.all(16),
@@ -1060,30 +1007,32 @@ class _Home extends State<Home> {
             ),
         ],
         const SizedBox(height: 20),
-        if (s != null) ...[
-          if (inbox) SelectableText('Saved to ${s.folder.path}'),
-          if (s.events.isNotEmpty)
-            Row(
-              children: [
-                Expanded(child: heading('Activity')),
-                TextButton(
-                  onPressed: () => setState(s.events.clear),
-                  child: const Text('Clear history'),
-                ),
-              ],
-            ),
-          for (final event in s.events)
-            ListTile(contentPadding: EdgeInsets.zero, title: Text(event)),
-        ],
+        if (inbox && !isWeb) SelectableText('Saved to ${service.folderPath}'),
+        if (service.events.isNotEmpty)
+          Row(
+            children: [
+              Expanded(child: heading('Activity')),
+              TextButton(
+                onPressed: () => setState(service.clearEvents),
+                child: const Text('Clear history'),
+              ),
+            ],
+          ),
+        for (final event in service.events)
+          ListTile(contentPadding: EdgeInsets.zero, title: Text(event)),
       ],
     );
     return DropTarget(
-      enable: !Platform.isIOS && !busy && !inbox && (host || allowed),
+      enable:
+          !isIOS &&
+          !busy &&
+          !inbox &&
+          ((host && service.supported) || (!host && allowed)),
       onDragEntered: (_) => setState(() => dragging = true),
       onDragExited: (_) => setState(() => dragging = false),
       onDragDone: (d) {
         setState(() => dragging = false);
-        run('Preparing files', () => acceptPaths(d.files.map((f) => f.path)));
+        run('Preparing files', () => acceptXFiles(d.files));
       },
       child: Scaffold(
         backgroundColor: dragging
@@ -1108,8 +1057,8 @@ class _Home extends State<Home> {
                             height: 40,
                           ),
                         ),
-                        SizedBox(width: 8),
-                        Text(
+                        const SizedBox(width: 8),
+                        const Text(
                           'Airly',
                           style: TextStyle(
                             fontSize: 36,
@@ -1129,21 +1078,22 @@ class _Home extends State<Home> {
                                 : Icons.dark_mode_outlined,
                           ),
                         ),
-                        OutlinedButton.icon(
-                          onPressed: busy || s == null
-                              ? null
-                              : () {
-                                  setState(() {
-                                    inbox = !inbox;
-                                    filter = '';
-                                  });
-                                  if (inbox) run('Refreshing', loadInbox);
-                                },
-                          icon: Icon(
-                            inbox ? Icons.arrow_back : Icons.inbox_outlined,
+                        if (!isWeb)
+                          OutlinedButton.icon(
+                            onPressed: busy || !service.isReady
+                                ? null
+                                : () {
+                                    setState(() {
+                                      inbox = !inbox;
+                                      filter = '';
+                                    });
+                                    if (inbox) run('Refreshing', loadInbox);
+                                  },
+                            icon: Icon(
+                              inbox ? Icons.arrow_back : Icons.inbox_outlined,
+                            ),
+                            label: Text(inbox ? 'Back' : 'Inbox'),
                           ),
-                          label: Text(inbox ? 'Back' : 'Inbox'),
-                        ),
                       ],
                     ),
                     const SizedBox(height: 24),

@@ -11,11 +11,12 @@ dependencies:
   qr_flutter: ^4.1.0
   path_provider: ^2.1.5
   desktop_drop: ^0.8.4
-  nsd: ^5.0.1
+  nsd: '>=4.0.0 <6.0.0'
   basic_utils: ^5.8.2
   archive: ^4.7.1
   crypto: ^3.0.8
-  file_picker: ^13.6.3
+  file_picker: '>=10.0.0 <14.0.0'
+  web: ^1.1.0
 flutter:
   uses-material-design: true
   assets:

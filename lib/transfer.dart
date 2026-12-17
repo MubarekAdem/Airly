@@ -146,7 +146,14 @@ class Airly {
     out.headers.set('Cache-Control', 'no-store');
     out.headers.set('Referrer-Policy', 'no-referrer');
     out.headers.set('X-Content-Type-Options', 'nosniff');
+    out.headers.set('Access-Control-Allow-Origin', '*');
+    out.headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
+    out.headers.set('Access-Control-Allow-Headers', 'Content-Type');
     try {
+      if (r.method == 'OPTIONS') {
+        out.statusCode = 204;
+        return;
+      }
       if (r.method == 'GET' && r.uri.path == '/airly.png') {
         out.headers.contentType = ContentType('image', 'png');
         out.add(icon);
